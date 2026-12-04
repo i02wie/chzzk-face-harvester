@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="referrer" content="no-referrer">
-<title>컷 갤러리</title>
+<title>갤러리</title>
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--fg:#1d1c1a;--mut:#8a867e;--line:#e4e1da;--acc:#1f6f5c;--star:#e2a400}
 *{box-sizing:border-box}
@@ -61,7 +61,7 @@ main{padding:22px 28px 60px}
 <body>
 <header id="hd" style="display:none">
   <div class="top">
-    <h1 id="ttl">컷 갤러리</h1>
+    <h1 id="ttl"></h1>
     <span class="meta" id="meta"></span>
     <span class="new" id="newb"></span>
     <span class="sp"></span>
@@ -112,7 +112,8 @@ function sorted() {
 }
 function render() {
   $('#hd').style.display = '';
-  $('#ttl').textContent = data.title || '컷 갤러리';
+  $('#ttl').textContent = data.title || ''; $('#ttl').style.display = data.title ? '' : 'none';
+  document.title = data.title || '갤러리';
   const up = new Date(data.updated);
   $('#meta').textContent = `${data.items.length}장 · ${up.toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })} 업데이트`;
   const cnt = {};
@@ -163,7 +164,7 @@ $('#zip').onclick = async () => {
     b.textContent = '압축 중…';
     const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = `${data.title || '컷'}_${shown.length}장.zip`; a.click();
+    a.download = `${data.title || '갤러리'}_${shown.length}장.zip`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   } catch (e) { toast('받기에 실패했어요. 다시 시도해주세요.'); }
   b.disabled = false; b.textContent = '⬇ 보이는 것 전부 받기 (zip)';

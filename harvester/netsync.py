@@ -36,9 +36,16 @@ THUMB_W = 720
 def load_conf() -> dict:
     try:
         with open(CONF, encoding="utf-8") as f:
-            return json.load(f)
+            c = json.load(f)
     except (OSError, ValueError):
         return {}
+    if c.get("title") == "용봉탕 컷 모음":          # 처음 설정 파일에 넣었던 제목 — 빼기로 함 (한 번만 정리)
+        c.pop("title")
+        try:
+            save_conf(c)
+        except OSError:
+            pass
+    return c
 
 
 def save_conf(c: dict) -> None:
@@ -144,7 +151,7 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
             items.append({"id": iid, "v": int(stt.st_mtime), "name": fn, "lib": os.path.basename(lib),
                           "tags": tags, "star": 1 if rep.get("star") else 0, "q": rep.get("q"),
                           "mode": rep.get("mode", "cut"), "w": fw, "h": fh})
-    title = c.get("title") or (os.path.basename(_libs(root)[0]) + " 컷 모음" if _libs(root) else "컷 갤러리")
+    title = c.get("title") or ""                       # 제목은 netlify.json 에 "title" 을 직접 넣었을 때만
     data = {"title": title, "updated": datetime.now(timezone.utc).isoformat(), "items": items}
     files[f"/d/{data_name(code)}.json"] = json.dumps(data, ensure_ascii=False).encode()
     return files, items
