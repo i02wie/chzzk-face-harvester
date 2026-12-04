@@ -158,7 +158,10 @@ def clean_rembg(lib: str, model: str, only: str | None, use_full: bool, overwrit
         from PIL import Image
         from rembg import new_session, remove
     except ImportError:
-        raise SystemExit("rembg가 없어요:  pip install \"rembg[cpu]\"   (NVIDIA GPU면 \"rembg[gpu]\")")
+        from .finish import ensure_rembg
+        ensure_rembg()
+        from PIL import Image
+        from rembg import new_session, remove
     session = new_session(model)
     src_root = os.path.join(lib, "_원본프레임") if use_full else lib
     files = collect_images(lib, only, use_full)

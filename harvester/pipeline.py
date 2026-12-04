@@ -66,6 +66,8 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
     rois: list[dict] = []
     preview: list = []
     last_roi, last_print = None, None
+    redetect_armed = True
+    miss_limit = max(3, int(round(3 * fps)))           # 3초 동안 얼굴이 안 보이면
     total = int(sum(g["end"] - g["start"] for g in segments) * fps)
     print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — 막대 오른쪽에 남은 시간이 나와요")
     bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True,
@@ -81,7 +83,9 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                     bar.set_postfix_str(f"캠 위치 찾는 중 ({sources_hms(off + c0)})")
                     scale = 1280 / info.width if info.width > 1280 else 1.0
                     samples = []
-                    for ts in np.linspace(c0, c1, int(a["roi_samples"]) + 2)[1:-1]:
+                    # 지금 시점의 레이아웃이 중요하니 앞으로 1분 안에서만 샘플 (나중 전환은 '얼굴 사라짐'으로 잡음)
+                    win_end = min(c1, c0 + float(a.get("roi_window_sec", 60)))
+                    for ts in np.linspace(c0, win_end, int(a["roi_samples"]) + 2)[1:-1]:
                         fr = video.grab_frame(path, float(ts), 1280 if scale < 1 else None)
                         if fr is not None:
                             samples.append(fr)
@@ -104,8 +108,20 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                 rx, ry, rw, rh = roi if roi else (0, 0, info.width, info.height)
                 bar.set_postfix_str(f"{sources_hms(off + c0)}~{sources_hms(off + c1)} 표정 분석")
                 prev = None
+                next_c0, miss = c1, 0
                 for t, frame in video.iter_frames(path, fps, c0, c1, roi, int(a["width"]), info):
                     r = vid_an.process(frame, int((off + t) * 1000))
+                    # 화면 레이아웃이 바뀌어 캠 자리에서 얼굴이 사라지면 → 바로 캠 위치 다시 찾기
+                    if r.get("face"):
+                        miss, redetect_armed = 0, True
+                    else:
+                        miss += 1
+                        if (roi_opt == "auto" and redetect_armed and miss >= miss_limit
+                                and c1 - t > 5 and t - c0 > 2):
+                            redetect_armed = False          # 자리 비움이면 얼굴이 다시 보일 때까지 반복 안 함
+                            next_c0 = t
+                            tqdm.write(f"[캠] {sources_hms(off + t)} 얼굴이 사라져서 캠 위치를 다시 찾아요")
+                            break
                     # 움직임 크기: 직전 샘플 대비 캠 영역 변화 (큰 액션일수록 큼)
                     small = cv2.cvtColor(cv2.resize(frame, (64, max(8, 64 * frame.shape[0] // frame.shape[1])),
                                                     interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
@@ -114,7 +130,7 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                     r.update(t=round(off + t, 3), seg=si, rx=rx, ry=ry, rw=rw, rh=rh)
                     rows.append(r)
                     bar.update(1)
-                c0 = c1
+                c0 = next_c0
             # 오디오 (이 구간만)
             if len(rows) > seg_rows_from:
                 bar.set_postfix_str("소리 크기 분석 중")
@@ -316,6 +332,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
     print(f"[선택] 장면 {len(moments)}개 → 장면마다 가장 크게 터진 프레임 다시 고르는 중…")
 
     an = Analyzer(models, video_mode=False)
+    finder = FaceFinder(models.get("_dir", "models"), an)
     hashes: list[tuple[int, set]] = []
     saved = []
     vid = vmeta["id"]
@@ -329,7 +346,16 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
             if res is None:
                 continue
             t, frame, feat, roi = res
-            box = _face_px(feat, roi) or _face_px(row.to_dict(), roi)
+            box = _face_px(feat, roi)
+            rx_, ry_, rw_, rh_ = roi
+            bad = box is None or (box[3] - ry_) > 0.97 * rh_ or (box[1] - ry_) < -0.02 * rh_
+            if bad:
+                # 캠 자리에서 얼굴이 안 보이거나 잘림 (레이아웃 전환 등) → 전체 화면에서 얼굴 찾아 그 주변으로
+                dets = finder.detect(frame)
+                if not dets:
+                    continue
+                box = tuple(int(v) for v in max(dets, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])))
+                roi = (0, 0, frame.shape[1], frame.shape[0])
             if box:
                 x0, y0, x1, y1 = box
                 fc = cv2.cvtColor(frame[max(0, y0):y1, max(0, x0):x1], cv2.COLOR_RGB2GRAY)

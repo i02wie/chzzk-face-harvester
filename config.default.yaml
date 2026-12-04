@@ -9,12 +9,13 @@ analysis:
   roi_chunk_min: 10      # 페이스캠 위치를 몇 분마다 다시 찾을지 (게임↔저챗 화면 전환 대응)
   roi_samples: 8         # 청크마다 캠 위치 탐색에 쓸 프레임 수 (게임 화면이 움직여야 캠 테두리가 구분됨)
   roi_expand_x: 3.4      # 캠 테두리가 안 보이는 변(누끼 캠 등)은 얼굴 폭의 몇 배까지 볼지
-  roi_expand_y: 3.2
+  roi_expand_y: 2.9      # (아래쪽 채팅이 덜 들어오게)
   baseline_window_min: 10  # '평소 얼굴' 기준을 잡는 이동 구간(분)
 
 selection:
   min_gap_sec: 12        # 같은 폴더 안에서 이 간격보다 가까운 장면은 하나만
   max_per_category: 30   # VOD 1개당 표정·손동작 종류별 최대 장수 (과장도 높은 순)
+  common_rate: 0.02      # 방송 중 이 비율보다 자주 나오는 표정은 '평소 모습'으로 보고 장수를 줄임
   dedup_hamming: 6       # 얼굴이 거의 같은 컷 제거 기준 (0~64, 높을수록 더 많이 제거)
   refine_window: 0.5     # 포착 시점 ±초 안에서 가장 선명하고 표정이 센 프레임을 다시 고름
   refine_fps: 12
@@ -92,9 +93,10 @@ expressions:
     blink: [0.55, 0.85]
     d_scrunch: [0.12, 0.35]
     _min_run: 2
-  입내밀기:
-    mouthPucker: [0.40, 0.75]
-    _min_run: 2           # 말하다가 '우/오' 발음하는 순간 제외
+  입내밀기:               # 마이크가 입을 가리면 오인식이 많아서 평소 대비 변화량으로
+    d_mouthPucker: [0.30, 0.60]
+    jawOpen: [0.15, 0.05]
+    _min_run: 3           # 말하다가 '우/오' 발음하는 순간 제외
   볼빵빵:
     cheekPuff: [0.20, 0.50]
   신남:                   # 눈 동그랗게 뜨고 활짝 웃기
@@ -140,7 +142,8 @@ gestures:
   얼굴가리기: hand_on_face
   머리감싸기: head_grab
   만세: both_hands_up
-  손가락하트: finger_heart      # 실험적
-  양손하트: two_hand_heart       # 실험적
+  # 손가락하트·양손하트는 실험적이라 기본은 꺼둠 (오검출이 많음). 쓰려면 config.yaml에 적기:
+  # 손가락하트: finger_heart
+  # 양손하트: two_hand_heart
 
 gesture_min_score: 0.6

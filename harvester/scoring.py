@@ -213,6 +213,7 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
         boost = np.ones(len(df))
     skip = np.array([bool(exclude(x)) for x in df["t"].to_numpy()]) if exclude else np.zeros(len(df), bool)
     t = df["t"].to_numpy()
+    face_mask = df["face"].to_numpy() > 0
     min_pct = float(sel.get("min_exaggeration_pct", 0)) / 100
 
     def add(axis, name, k, cat_score):
@@ -239,6 +240,11 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
             rank = np.where(skip, -1.0, rank)
             min_run = int(opt.get("_min_run", 1))
             max_n = int(opt.get("_max", sel["max_per_category"]))
+            # 이 스트리머에게 늘 있는 표정이면(평소 모습) 특별하지 않으니 가장 센 몇 장만
+            rate = float((s[face_mask] >= thr).mean()) if face_mask.any() else 0.0
+            common = float(sel.get("common_rate", 0.02))
+            if rate > common:
+                max_n = min(max_n, max(3, int(round(sel["max_per_category"] * common / rate))))
             for k in pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run,
                                   sel["min_gap_sec"], max_n):
                 add(axis, name, k, s[k])

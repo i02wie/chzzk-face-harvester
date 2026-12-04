@@ -34,12 +34,35 @@ URLS = {
 
 # ── 준비 ─────────────────────────────────────────────────────
 
-def ensure_deps() -> None:
+def has_nvidia() -> bool:
     import shutil
-    has_nvidia = shutil.which("nvidia-smi") is not None
+    return shutil.which("nvidia-smi") is not None
+
+
+def rembg_packages() -> list[str]:
+    """NVIDIA 그래픽카드가 있으면 GPU판 (CUDA 라이브러리까지 pip로 같이 받아서 따로 설치할 것 없음)."""
+    return ["rembg", "onnxruntime-gpu[cuda,cudnn]"] if has_nvidia() else ["rembg[cpu]"]
+
+
+def ensure_rembg() -> None:
+    try:
+        import onnxruntime  # noqa: F401
+        import rembg  # noqa: F401
+        if has_nvidia() and "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+            raise ImportError
+    except ImportError:
+        print("[완성본] 누끼 도구 설치 중…" + (" (NVIDIA 그래픽카드용)" if has_nvidia() else ""))
+        if has_nvidia():   # CPU판이 먼저 깔려 있으면 GPU판과 충돌해서 정리
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime"])
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                            *rembg_packages()])
+        if r.returncode != 0:
+            raise RuntimeError("누끼 도구 설치 실패 — 위 메시지를 Claude에게 보여주세요")
+
+
+def ensure_deps() -> None:
     missing = []
-    for mod, pkg in (("torch", "torch"), ("ultralytics", "ultralytics"),
-                     ("rembg", "rembg[gpu]" if has_nvidia else "rembg[cpu]")):
+    for mod, pkg in (("torch", "torch"), ("ultralytics", "ultralytics")):
         try:
             __import__(mod)
         except ImportError:
@@ -49,6 +72,7 @@ def ensure_deps() -> None:
         r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *missing])
         if r.returncode != 0:
             raise RuntimeError("AI 도구 설치 실패 — 위 메시지를 Claude에게 보여주세요")
+    ensure_rembg()
     os.environ.setdefault("YOLO_AUTOINSTALL", "false")
     os.environ.setdefault("YOLO_OFFLINE", "true")
 
@@ -164,6 +188,12 @@ class Finisher:
         from PIL import Image
         from rembg import new_session, remove
         if self._rembg is None:
+            try:
+                import onnxruntime as ort
+                if hasattr(ort, "preload_dlls"):
+                    ort.preload_dlls()            # pip로 받은 CUDA 라이브러리 불러오기
+            except Exception:
+                pass
             print("[완성본] 누끼 모델 준비 중 (처음 한 번 약 1GB 다운로드)…")
             last = None
             for attempt in range(4):              # 큰 파일이라 중간에 끊기면 다시 받기
@@ -175,6 +205,12 @@ class Finisher:
                     print(f"  다운로드가 끊겨서 다시 시도해요 ({attempt + 1}/4)")
             if self._rembg is None:
                 raise RuntimeError(f"누끼 모델을 받지 못했어요: {last}")
+            try:
+                prov = self._rembg.inner_session.get_providers()
+                print("[완성본] 누끼: " + ("그래픽카드(GPU) 사용 ✓" if "CUDAExecutionProvider" in prov
+                                         else "CPU 사용 (그래픽카드를 못 써서 느릴 수 있어요)"))
+            except Exception:
+                pass
         m = remove(Image.fromarray(rgb), session=self._rembg, only_mask=True, post_process_mask=False)
         return np.array(m.convert("L"))
 

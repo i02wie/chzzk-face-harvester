@@ -347,7 +347,8 @@ def menu(parser) -> None:
                     a = parser.parse_args(["clean", lib, "--workflow", wf])
                 else:
                     print("[준비] 배경 제거 도구 설치 확인 중…")
-                    subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "rembg[cpu]"])
+                    from harvester.finish import ensure_rembg
+                    ensure_rembg()
                     a = parser.parse_args(["clean", lib, "--backend", "rembg"])
                 a.func(a)
                 open_path(os.path.join(lib, "_정리본"))
