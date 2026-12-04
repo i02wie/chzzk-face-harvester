@@ -198,9 +198,18 @@ def _cmd_run(a):
         libs.append(pipeline.run_one(segments, vmeta, cfg, models, a.out, channel,
                                      pipeline.parse_roi(a.roi), a.reanalyze))
         report_speed(a.out, dl_sec, pipeline.LAST_RUN)
-        if a.delete_video and vmeta.get("url"):
-            for f in {g["file"] for g in segments}:
-                os.remove(f)
+        keep = (cfg.get("download") or {}).get("keep_video", False)
+        if (a.delete_video or not keep) and str(vmeta.get("url", "")).startswith("http"):
+            # 분석이 끝난 영상은 지움 (다시 고르기는 치지직 원본에서 장면만 가져와서 돼요) → 저장공간 확보
+            gone = 0.0
+            for f in {g["file"] for g in segments} | set(glob.glob(os.path.join(a.out, "_downloads", f"{vmeta['id'].split('_')[0]}*.part"))):
+                try:
+                    gone += os.path.getsize(f) / 1e9
+                    os.remove(f)
+                except OSError:
+                    pass
+            if gone:
+                print(f"[정리] 분석이 끝난 영상 파일을 지웠어요 ({gone:.1f}GB 확보)")
     return libs
 
 
@@ -307,6 +316,40 @@ def open_path(p: str) -> None:
         pass
 
 
+def clean_videos(root: str) -> None:
+    """분석이 끝난 방송의 받은 영상 파일 지우기 (다시 고르기는 치지직 원본에서 가져와서 계속 돼요)."""
+    import shutil
+    dl = os.path.join(root, "_downloads")
+    done = set()
+    for mp in glob.glob(os.path.join(root, "*", "_cache", "*", "meta.json")):
+        if os.path.exists(os.path.join(os.path.dirname(mp), "picks.json")):
+            done.add(os.path.basename(os.path.dirname(mp)).split("_")[0])
+    files = []
+    for f in sorted(glob.glob(os.path.join(dl, "*"))):
+        name = os.path.basename(f)
+        vid = name.split(".")[0].split("_")[0]
+        if vid in done and (name.endswith((".mp4", ".mkv", ".webm", ".m4a")) or ".part" in name):
+            files.append(f)
+    free = shutil.disk_usage(root).free / 1e9
+    if not files:
+        print(f"지울 영상이 없어요. (남은 저장공간 {free:.0f}GB)")
+        return
+    total = sum(os.path.getsize(f) for f in files) / 1e9
+    print(f"\n분석이 끝난 방송의 영상 {len(files)}개 — 합계 {total:.1f}GB (지금 남은 공간 {free:.0f}GB)")
+    for f in files:
+        print(f"  {os.path.getsize(f) / 1e9:6.1f}GB  {os.path.basename(f)}")
+    print("지워도 사진·평가·완성본은 그대로고, 다시 고르기는 치지직 원본에서 장면만 가져와서 계속 돼요.")
+    if input("지울까요? (y = 지우기, 엔터 = 취소): ").strip().lower() not in ("y", "ㅛ", "yes"):
+        print("취소했어요.")
+        return
+    for f in files:
+        try:
+            os.remove(f)
+        except OSError as e:
+            print(f"  ✗ {os.path.basename(f)}: {e}")
+    print(f"[정리] 완료 — 남은 저장공간 {shutil.disk_usage(root).free / 1e9:.0f}GB")
+
+
 def web_menu(root: str) -> None:
     """외부 공유용 웹 갤러리 설정 + 지금 올리기."""
     import webbrowser
@@ -406,6 +449,7 @@ def menu(parser) -> None:
         print(" 7) 👍 컷 완성본 한꺼번에 만들기  (배경 누끼)")
         print(" 8) 모아둔 사진 가져오기  (캠 영역만 잘라서 갤러리에 → 평가)")
         print(" 9) 외부 공유용 웹 갤러리  (누끼 완성본 → 인터넷 링크로 공유)")
+        print("10) 다 쓴 영상 지우기  (저장공간 확보 — 분석 끝난 영상만)")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -478,6 +522,8 @@ def menu(parser) -> None:
                     open_gallery(root, lib)
             elif c == "9":
                 web_menu(root)
+            elif c == "10":
+                clean_videos(root)
             elif c == "0":
                 return
         except SystemExit as e:

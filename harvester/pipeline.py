@@ -662,8 +662,14 @@ def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root
             print("  ⚠ 얼굴이 거의 안 잡혔어요. 캠이 작거나 가려졌다면 --roi x,y,w,h 로 캠 영역을 직접 지정해보세요.")
 
     missing = [g["file"] for g in meta["segments"] if not os.path.exists(g["file"])]
-    if missing:
-        raise SystemExit(f"원본 영상이 없어서 저장할 수 없어요: {missing[0]}")
+    if missing and not vmeta.get("hq"):
+        if str(vmeta.get("url", "")).startswith("http"):
+            # 받은 영상을 지웠어도: 치지직 원본 스트림에서 고른 장면만 가져오면 됨
+            vmeta = {**vmeta, "hq": {"url": vmeta["url"], "height": max(int(g.get("height") or 0) for g in meta["segments"]),
+                                     "cookies": None}}
+            print("[원본] 받은 영상 파일은 지워져 있어서, 치지직 원본에서 고른 장면만 바로 가져올게요")
+        else:
+            raise SystemExit(f"원본 영상이 없어서 저장할 수 없어요: {missing[0]}")
     kept = rated_previous(lib, vmeta["id"])
     if kept:
         print(f"[유지] 이미 👍/🤷 평가한 {len(kept)}장은 그대로 두고 나머지만 다시 골라요")

@@ -293,6 +293,7 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
                        outtmpl=os.path.join(dl_dir, f"%(id)s_{ah}p.%(ext)s"))
         if not os.path.exists(lq_mp4):
             dur = info.get("duration")
+            need_space(dl_dir, dur, 1.5)                   # 720p ≈ 시간당 1.4GB
             print(f"[다운로드] {meta['title']}  (분석용 {ah}p"
                   + (f", 방송 {_hms(dur)} 분량" if dur else "")
                   + f") — 저장되는 사진은 {best_h}p 원본에서 따로 가져와요")
@@ -312,6 +313,7 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
 
     if segments is None:
         if not os.path.exists(full_mp4):
+            need_space(dl_dir, info.get("duration"), 4.0)  # 1080p ≈ 시간당 3.7GB
             dur = info.get("duration")
             h = info.get("height") or max((f.get("height") or 0) for f in (info.get("requested_formats") or [info]))
             print(f"[다운로드] {meta['title']}  (전체 {h}p 원본 화질"
@@ -335,6 +337,24 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
     with open(os.path.join(dl_dir, f"{meta['id']}.json"), "w", encoding="utf-8") as f:
         json.dump({**meta, "segments": segments}, f, ensure_ascii=False, indent=2)
     return segments, meta
+
+
+def need_space(folder: str, dur_sec, gb_per_hour: float) -> None:
+    """받기 전에 저장공간 확인. 영상+소리를 따로 받았다가 합치느라 잠깐 두 배 가까이 필요해요."""
+    import shutil
+    if not dur_sec:
+        return
+    os.makedirs(folder, exist_ok=True)
+    size = float(dur_sec) / 3600 * gb_per_hour
+    need = size * 2.0 + 3.0
+    free = shutil.disk_usage(folder).free / 1e9
+    if free < need:
+        raise SystemExit(
+            f"저장공간이 부족해요: 남은 공간 {free:.0f}GB, 필요한 공간 약 {need:.0f}GB (영상 약 {size:.0f}GB)\n"
+            f"  메뉴 10) 다 쓴 영상 지우기 로 분석이 끝난 영상을 지우거나, 다른 파일을 정리한 뒤 다시 해주세요.\n"
+            f"  (공간이 꽉 차면 컴퓨터가 멈출 수 있어서 미리 멈췄어요)")
+    if free < need + 10:
+        print(f"[안내] 남은 저장공간 {free:.0f}GB — 이번 다운로드에 약 {need:.0f}GB가 잠깐 필요해요")
 
 
 def hq_source(hq: dict) -> dict:
