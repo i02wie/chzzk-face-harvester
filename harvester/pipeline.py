@@ -52,8 +52,25 @@ def parse_roi(s: str | None):
     return x, y, w, h
 
 
-def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto") -> tuple[pd.DataFrame, dict]:
-    """segments: [{file, offset, start, end}] — 시간 t는 방송(VOD) 기준으로 기록."""
+class _QuietBar:
+    """여러 프로세스로 나눠 분석할 때: 막대는 본 창 하나만, 여기선 진행 수만 보냄."""
+    def __init__(self, cb):
+        self.cb = cb
+
+    def update(self, n=1):
+        self.cb(n)
+
+    def set_postfix_str(self, *_a, **_k):
+        pass
+
+    def close(self):
+        pass
+
+
+def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto",
+                  progress=None, seg_ids: list[int] | None = None) -> tuple[pd.DataFrame, dict]:
+    """segments: [{file, offset, start, end}] — 시간 t는 방송(VOD) 기준으로 기록.
+    progress: 주면 자체 진행 막대 대신 progress(n) 호출 (병렬 분석용). seg_ids: 행에 적을 원래 구간 번호."""
     a = cfg["analysis"]
     fps = float(a["fps"])
     chunk = float(a["roi_chunk_min"]) * 60
@@ -69,9 +86,12 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
     redetect_armed = True
     miss_limit = max(3, int(round(3 * fps)))           # 3초 동안 얼굴이 안 보이면
     total = int(sum(g["end"] - g["start"] for g in segments) * fps)
-    print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — 막대 오른쪽에 남은 시간이 나와요")
-    bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True,
-               bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}")
+    if progress is None:
+        print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — 막대 오른쪽에 남은 시간이 나와요")
+        bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True,
+                   bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}")
+    else:
+        bar = _QuietBar(progress)
     try:
         for si, g in enumerate(segments):
             path, off, info = g["file"], float(g["offset"]), infos[g["file"]]
@@ -127,7 +147,7 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                                                     interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
                     r["motion"] = float(np.abs(small - prev).mean() / 255) if prev is not None else np.nan
                     prev = small
-                    r.update(t=round(off + t, 3), seg=si, rx=rx, ry=ry, rw=rw, rh=rh)
+                    r.update(t=round(off + t, 3), seg=seg_ids[si] if seg_ids else si, rx=rx, ry=ry, rw=rw, rh=rh)
                     rows.append(r)
                     bar.update(1)
                 c0 = next_c0
@@ -151,6 +171,88 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
         if c not in df:
             df[c] = np.nan
 
+    meta = {"fps": fps, "rois": rois, "_preview": preview, "face_rate": float(df["face"].mean()),
+            "segments": [{**g, "width": infos[g["file"]].width, "height": infos[g["file"]].height,
+                          "fps_src": infos[g["file"]].fps, "duration": infos[g["file"]].duration}
+                         for g in segments]}
+    return df, meta
+
+
+# ── 1-b) 여러 프로세스로 나눠 분석 (CPU 코어를 여러 개 써서 빠르게) ─────────
+
+def analysis_workers(cfg: dict) -> int:
+    w = cfg["analysis"].get("workers", "auto")
+    if str(w).lower() == "auto":
+        n = os.cpu_count() or 2
+        return 4 if n >= 12 else 3 if n >= 8 else 2 if n >= 4 else 1
+    return max(1, int(w))
+
+
+def _split(segments: list[dict], n: int, min_part: float = 600.0) -> list[list[tuple[int, dict]]]:
+    """전체 길이를 n등분 (각 조각 최소 10분). 반환: 일꾼별 [(원래 구간 번호, 잘린 구간), …]."""
+    total = sum(float(g["end"]) - float(g["start"]) for g in segments)
+    n = max(1, min(n, int(total // min_part)))
+    size = total / n
+    parts: list[list[tuple[int, dict]]] = [[] for _ in range(n)]
+    pos = 0.0
+    for si, g in enumerate(segments):
+        s0, e0 = float(g["start"]), float(g["end"])
+        while s0 < e0 - 1e-6:
+            k = min(n - 1, int(pos // size))
+            cut = min(e0, s0 + ((k + 1) * size - pos)) if k < n - 1 else e0
+            parts[k].append((si, {**g, "start": s0, "end": cut}))
+            pos += cut - s0
+            s0 = cut
+    return [p for p in parts if p]
+
+
+def _analyze_part(args):
+    part, cfg, models, roi_opt, q = args
+    video.require_ffmpeg()                          # 새 프로세스라 ffmpeg 설정을 다시 잡음
+    df, meta = analyze_video([g for _, g in part], cfg, models, roi_opt,
+                             progress=lambda n: q.put(n), seg_ids=[si for si, _ in part])
+    return df, meta
+
+
+def analyze_any(segments: list[dict], cfg: dict, models: dict, roi_opt="auto") -> tuple[pd.DataFrame, dict]:
+    """영상이 길면 여러 프로세스로 나눠 동시에 분석, 짧으면 그대로."""
+    n = analysis_workers(cfg)
+    parts = _split(segments, n) if n > 1 else []
+    if len(parts) <= 1:
+        return analyze_video(segments, cfg, models, roi_opt)
+    import multiprocessing as mp
+    import queue as _queue
+    from concurrent.futures import ProcessPoolExecutor
+    fps = float(cfg["analysis"]["fps"])
+    total = int(sum(float(g["end"]) - float(g["start"]) for g in segments) * fps)
+    print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — {len(parts)}개로 나눠 동시에 분석해요")
+    ctx = mp.get_context("spawn")
+    with ctx.Manager() as mgr:
+        q = mgr.Queue()
+        bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True,
+                   bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}")
+        bar.set_postfix_str(f"{len(parts)}개 동시 진행")
+        try:
+            with ProcessPoolExecutor(max_workers=len(parts), mp_context=ctx) as ex:
+                futs = [ex.submit(_analyze_part, (p, cfg, models, roi_opt, q)) for p in parts]
+                while not all(f.done() for f in futs):
+                    try:
+                        bar.update(q.get(timeout=0.5))
+                    except _queue.Empty:
+                        pass
+                results = [f.result() for f in futs]
+            while True:
+                try:
+                    bar.update(q.get_nowait())
+                except _queue.Empty:
+                    break
+        finally:
+            bar.close()
+    dfs = [r[0] for r in results]
+    df = pd.concat(dfs, ignore_index=True).sort_values("t", kind="stable").reset_index(drop=True)
+    rois = sorted([x for r in results for x in r[1]["rois"]], key=lambda x: x["start"])
+    preview = sorted([x for r in results for x in r[1]["_preview"]], key=lambda x: x[0])
+    infos = {g["file"]: video.probe(g["file"]) for g in segments}
     meta = {"fps": fps, "rois": rois, "_preview": preview, "face_rate": float(df["face"].mean()),
             "segments": [{**g, "width": infos[g["file"]].width, "height": infos[g["file"]].height,
                           "fps_src": infos[g["file"]].fps, "duration": infos[g["file"]].duration}
@@ -456,7 +558,7 @@ def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root
         with open(meta_p, encoding="utf-8") as f:
             meta = json.load(f)["analysis"]
     else:
-        df, meta = analyze_video(segments, cfg, models, roi_opt)
+        df, meta = analyze_any(segments, cfg, models, roi_opt)
         LAST_RUN["analyze_sec"] = time.time() - t_start
         LAST_RUN["video_sec"] = sum(float(g["end"]) - float(g["start"]) for g in meta["segments"])
         save_cam_preview(meta.pop("_preview", []), os.path.join(cd, "캠인식_확인.png"))
