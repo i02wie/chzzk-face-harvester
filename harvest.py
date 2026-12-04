@@ -170,7 +170,9 @@ def cmd_run(a):
         print(f"\n━━ {src}")
         import time
         t0 = time.time()
-        segments, vmeta = sources.fetch(src, a.out, a.cookies_from_browser, a.max_height, ranges)
+        segments, vmeta = sources.fetch(src, a.out, a.cookies_from_browser, a.max_height, ranges,
+                                        analysis_height=(cfg.get("download") or {}).get("analysis_height")
+                                        if not a.max_height else None)
         dl_sec = time.time() - t0
         channel = a.channel
         if ranges:

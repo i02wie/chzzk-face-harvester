@@ -181,7 +181,7 @@ class _HookBar:
 
 
 def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
-          max_height: int | None = None, ranges=None) -> tuple[list[dict], dict]:
+          max_height: int | None = None, ranges=None, analysis_height: int | None = None) -> tuple[list[dict], dict]:
     """URL이면 yt-dlp로 받고, 로컬 파일이면 그대로 사용.
     ranges: (영상길이) -> [(시작초, 끝초), ...] 함수. 주면 그 구간만 받아서 분석 (URL이면 구간만 다운로드).
     반환: (분석 구간 목록, 메타). 구간 = {file, offset(방송 기준 시각 = 파일 0초), start, end(파일 기준)}"""
@@ -262,6 +262,29 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
                 print(f"  구간 다운로드 실패({e}) → 전체를 받은 뒤 구간만 분석할게요")
                 segments = None
 
+    # 빠른 방식: 분석용은 낮은 화질로 받고, 고른 장면만 나중에 원본(최고 화질)에서 바로 가져옴
+    best_h = info.get("height") or max((f.get("height") or 0) for f in (info.get("requested_formats") or [info]))
+    if (segments is None and analysis_height and not os.path.exists(full_mp4)
+            and best_h and int(analysis_height) < best_h):
+        ah = int(analysis_height)
+        lq_mp4 = os.path.join(dl_dir, f"{vid}_{ah}p.mp4")
+        lq_opts = dict(opts, format=f"bv*[height<={ah}]+ba/b[height<={ah}]",
+                       outtmpl=os.path.join(dl_dir, f"%(id)s_{ah}p.%(ext)s"))
+        if not os.path.exists(lq_mp4):
+            dur = info.get("duration")
+            print(f"[다운로드] {meta['title']}  (분석용 {ah}p"
+                  + (f", 방송 {_hms(dur)} 분량" if dur else "")
+                  + f") — 저장되는 사진은 {best_h}p 원본에서 따로 가져와요")
+            with yt_dlp.YoutubeDL(dict(lq_opts, progress_hooks=[_HookBar()])) as ydl:
+                lq_info = ydl.extract_info(source, download=False)
+                res = ydl.process_ie_result(lq_info, download=True)
+            fp = (res.get("requested_downloads") or [{}])[0].get("filepath")
+            if fp and os.path.exists(fp):
+                lq_mp4 = fp
+        if os.path.exists(lq_mp4):
+            meta["hq"] = {"url": meta["url"], "height": best_h, "cookies": cookies_browser}
+            segments = _segments_for_file(os.path.abspath(lq_mp4), (lambda d: rs) if rs else ranges)
+
     if segments is None:
         if not os.path.exists(full_mp4):
             dur = info.get("duration")
@@ -283,6 +306,29 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
     with open(os.path.join(dl_dir, f"{meta['id']}.json"), "w", encoding="utf-8") as f:
         json.dump({**meta, "segments": segments}, f, ensure_ascii=False, indent=2)
     return segments, meta
+
+
+def hq_source(hq: dict) -> dict:
+    """고른 장면을 가져올 원본(최고 화질) 영상 주소. 주소는 시간이 지나면 만료돼서 저장할 때마다 새로 받음."""
+    import yt_dlp
+    opts = {"quiet": True, "no_warnings": True, "format": "bv*", "noprogress": True}
+    if hq.get("cookies"):
+        opts["cookiesfrombrowser"] = (hq["cookies"],)
+    last = None
+    for _ in range(3):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(hq["url"], download=False)
+            f = (info.get("requested_formats") or [info])[0]
+            if not f.get("url"):
+                raise RuntimeError("영상 주소가 비어 있음")
+            hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or info.get("http_headers") or {}).items())
+            return {"file": f["url"], "headers": hdr or None, "width": int(f.get("width") or 0),
+                    "height": int(f.get("height") or 0), "fps_src": float(f.get("fps") or 30.0),
+                    "duration": float(info.get("duration") or 0)}
+        except Exception as e:  # 잠깐 끊긴 경우 다시
+            last = e
+    raise RuntimeError(f"원본 화질 영상 주소를 가져오지 못했어요: {last}")
 
 
 def _ffmpeg_path() -> str:

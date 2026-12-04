@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import os
 
 import cv2
@@ -312,16 +313,40 @@ def _sharpness(rgb: np.ndarray, box) -> float:
     return float(cv2.Laplacian(g, cv2.CV_64F).var())
 
 
-def refine(seg: dict, pick: dict, row, base_row: pd.Series,
-           cfg: dict, an: Analyzer) -> tuple[float, np.ndarray, dict, tuple] | None:
+def _scaled_roi(row, seg: dict) -> tuple[int, int, int, int]:
+    """분석용(낮은 화질) 영상에서 찾은 캠 영역을 저장용 원본 화질 좌표로."""
+    rx, ry, rw, rh = _roi_of(row)
+    k = float(seg.get("scale") or 1.0)
+    if k == 1.0:
+        return rx, ry, rw, rh
+    W, H = int(seg["width"]), int(seg["height"])
+    x0, y0 = max(0, int(rx * k)), max(0, int(ry * k))
+    x1, y1 = min(W, int(round((rx + rw) * k))), min(H, int(round((ry + rh) * k)))
+    return x0, y0, max(2, x1 - x0), max(2, y1 - y0)
+
+
+def grab_for(seg: dict, pick: dict, cfg: dict) -> list:
+    """장면 앞뒤 burst 프레임 (원본 주소면 그 부분만 받아옴, 끊기면 다시)."""
     sel = cfg["selection"]
-    roi = _roi_of(row)
-    rx, ry, rw, rh = roi
     w = float(sel["refine_window"])
     info = video.VideoInfo(seg["width"], seg["height"], seg["fps_src"], seg["duration"])
     off = float(seg["offset"])
-    burst = [(off + t, fr) for t, fr in
-             video.grab_burst(seg["file"], pick["t"] - off - w, 2 * w, float(sel["refine_fps"]), info)]
+    for attempt in range(3 if seg.get("headers") is not None or str(seg["file"]).startswith("http") else 1):
+        fr = video.grab_burst(seg["file"], pick["t"] - off - w, 2 * w, float(sel["refine_fps"]), info,
+                              seg.get("headers"))
+        if fr:
+            return [(off + t, f) for t, f in fr]
+        time.sleep(1.5 * (attempt + 1))
+    return []
+
+
+def refine(seg: dict, pick: dict, row, base_row: pd.Series,
+           cfg: dict, an: Analyzer, burst: list | None = None) -> tuple[float, np.ndarray, dict, tuple] | None:
+    sel = cfg["selection"]
+    roi = _scaled_roi(row, seg)
+    rx, ry, rw, rh = roi
+    if burst is None:
+        burst = grab_for(seg, pick, cfg)
     if not burst:
         return None
     aw = int(cfg["analysis"]["width"])
@@ -440,12 +465,60 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
     saved = []
     vid = vmeta["id"]
     save_full = bool(cfg["selection"].get("save_full_frame", False))
+    # 분석은 낮은 화질로 했으면 → 저장할 장면은 원본(최고 화질) 영상 주소에서 바로 가져옴
+    segs = meta["segments"]
+    if vmeta.get("hq"):
+        from . import sources
+        print(f"[원본] {vmeta['hq'].get('height')}p 원본 영상 주소 가져오는 중… (고른 장면만 받아요)")
+        try:
+            src = sources.hq_source(vmeta["hq"])
+        except Exception as e:
+            raise SystemExit(f"{e}\n인터넷 연결을 확인하고 메뉴 3) 다시 고르기 를 누르면 분석 없이 이어서 저장해요.")
+        ui = video.url_info(src["file"], src["headers"])
+        want = int(vmeta["hq"].get("height") or 0)
+        if not ui["ok"] or (want and ui["height"] < want):
+            # 이 컴퓨터의 ffmpeg가 스트림을 바로 못 읽으면 → 예전 방식(원본 전체 받기)으로 안전하게
+            why = "주소를 열 수 없음" if not ui["ok"] else f"{ui['height']}p 밖에 안 보임"
+            print(f"[원본] 원본 영상에서 장면만 바로 가져올 수 없어요 ({why}) → 원본 화질 영상을 통째로 받아서 저장할게요")
+            full, _m = sources.fetch(vmeta["hq"]["url"], os.path.dirname(os.path.abspath(lib_dir)),
+                                     vmeta["hq"].get("cookies"), None, None, analysis_height=None)
+            f0 = full[0]
+            inf = video.probe(f0["file"])
+            src = {"file": f0["file"], "headers": None, "width": inf.width, "height": inf.height,
+                   "fps_src": inf.fps, "duration": inf.duration}
+        segs = []
+        for g in meta["segments"]:
+            k = src["width"] / float(g["width"]) if src["width"] and g.get("width") else 1.0
+            segs.append({**g, "file": src["file"], "headers": src["headers"], "width": src["width"],
+                         "height": src["height"], "fps_src": src["fps_src"],
+                         "duration": src["duration"] or g.get("duration"), "scale": k})
+        print(f"[원본] {src['width']}x{src['height']} 원본에서 저장해요 (분석용 화질의 {k:.2f}배)")
+
+    order = sorted(moments, key=lambda x: x["t"])
+    def seg_of(p):
+        row = df.iloc[p["idx"]]
+        return segs[int(row.get("seg", 0)) if "seg" in row else 0]
+    # 원본 주소에서 받을 땐 몇 장면씩 미리 받아두기 (기다리는 시간 줄이기)
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=4) if (vmeta.get("hq") and str(segs[0]["file"]).startswith("http")) else None
+    ahead = 6
+    futs: dict[int, object] = {}
+    def prefetch(i):
+        if pool is not None and i < len(order) and i not in futs:
+            futs[i] = pool.submit(grab_for, seg_of(order[i]), order[i], cfg)
+    missed = 0
     try:
-        for p in tqdm(sorted(moments, key=lambda x: x["t"]), desc="저장", unit="장", dynamic_ncols=True,
-                      bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}"):
+        for i, p in enumerate(tqdm(order, desc="저장", unit="장", dynamic_ncols=True,
+                      bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}")):
+            for j in range(i, i + ahead):
+                prefetch(j)
             row = df.iloc[p["idx"]]
-            seg = meta["segments"][int(row.get("seg", 0)) if "seg" in row else 0]
-            res = refine(seg, p, row, base.iloc[p["idx"]], cfg, an)
+            seg = seg_of(p)
+            burst = futs.pop(i).result() if i in futs else None
+            if pool is not None and not burst:
+                missed += 1
+                continue
+            res = refine(seg, p, row, base.iloc[p["idx"]], cfg, an, burst)
             if res is None:
                 continue
             t, frame, feat, roi = res
@@ -489,6 +562,10 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
                           "roi": crop, "face": face_n, "calm": bool(p.get("calm"))})
     finally:
         an.close()
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+    if missed:
+        print(f"  ⚠ {missed}장면은 원본 영상에서 받아오지 못해서 건너뛰었어요 (메뉴 3) 다시 고르기 로 다시 시도할 수 있어요)")
     return saved
 
 

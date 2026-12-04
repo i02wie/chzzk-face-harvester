@@ -85,24 +85,43 @@ def crop_filter(roi: tuple[int, int, int, int] | None) -> str:
     return f"crop={w}:{h}:{x}:{y},"
 
 
+def _is_url(path: str) -> bool:
+    return path.startswith(("http://", "https://"))
+
+
 def iter_frames(path: str, fps: float, start: float, end: float,
                 roi: tuple[int, int, int, int] | None, out_w: int,
-                src: VideoInfo) -> Iterator[tuple[float, np.ndarray]]:
-    """[start, end) 구간을 fps로 샘플링해 (시간, RGB 배열)을 내보냄. roi가 있으면 그 영역만 잘라서 축소."""
+                src: VideoInfo, headers: str | None = None) -> Iterator[tuple[float, np.ndarray]]:
+    """[start, end) 구간을 fps로 샘플링해 (시간, RGB 배열)을 내보냄. roi가 있으면 그 영역만 잘라서 축소.
+    path 가 주소(URL)면 그 부분만 받아서 읽음 (headers: 주소에 필요한 HTTP 헤더)."""
     rw, rh = (roi[2], roi[3]) if roi else (src.width, src.height)
     out_w = _even(min(out_w, rw))
     out_h = _even(rh * out_w / rw)
     vf = f"{crop_filter(roi)}fps={fps},scale={out_w}:{out_h}"
-    hw = ["-hwaccel", "auto"] if HWACCEL else []
-    cmd = [FFMPEG, "-v", "error", *hw, "-ss", f"{start:.3f}", "-i", path,
-           "-t", f"{max(0.0, end - start):.3f}", "-an", "-vf", vf,
-           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    url = _is_url(path)
+    hw = ["-hwaccel", "auto"] if (HWACCEL and not url) else []
+    net = (["-headers", headers] if headers else []) + (
+        ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "30000000"]
+        if url else [])
+    if url:
+        # 스트리밍(HLS 등)은 '조각' 단위로만 이동돼서 시각이 몇 초씩 어긋남 → 원래 시각표(copyts)로 정확히 잘라냄
+        s0 = _url_start(path, headers)
+        a, b = s0 + start, s0 + end
+        vf = (f"trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
+              f"{crop_filter(roi)}fps={fps},scale={out_w}:{out_h}")
+        cmd = [FFMPEG, "-v", "error", *net, "-ss", f"{max(0.0, start - 3):.3f}", "-copyts", "-i", path,
+               "-an", "-vf", vf, "-frames:v", str(int((end - start) * fps) + 1),
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    else:
+        cmd = [FFMPEG, "-v", "error", *hw, *net, "-ss", f"{start:.3f}", "-i", path,
+               "-t", f"{max(0.0, end - start):.3f}", "-an", "-vf", vf,
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 7)
     n = out_w * out_h * 3
     i = 0
-    if HWACCEL and not _hw_ok(path):
+    if HWACCEL and not url and not _hw_ok(path):
         globals()["HWACCEL"] = False
-        yield from iter_frames(path, fps, start, end, roi, out_w, src)
+        yield from iter_frames(path, fps, start, end, roi, out_w, src, headers)
         return
     try:
         while True:
@@ -115,6 +134,33 @@ def iter_frames(path: str, fps: float, start: float, end: float,
         proc.stdout.close()
         proc.kill()
         proc.wait()
+
+
+_URL_START: dict = {}
+
+
+def url_info(path: str, headers: str | None) -> dict:
+    """스트림 주소를 ffmpeg로 열어봄: 열리는지, 첫 시각(start), 가장 큰 영상 높이."""
+    if path in _URL_START:
+        return _URL_START[path]
+    import re
+    cmd = [FFMPEG, "-hide_banner", *(["-headers", headers] if headers else []), "-i", path]
+    try:
+        err = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=60).stderr
+    except subprocess.TimeoutExpired:
+        err = ""
+    m = re.search(r"start:\s*(-?[\d.]+)", err)
+    hs = [int(h) for line in err.splitlines() if "Video:" in line
+          for _w, h in re.findall(r"\b(\d{3,5})x(\d{3,5})\b", line)]
+    _URL_START[path] = {"ok": bool(hs), "start": float(m.group(1)) if m else 0.0,
+                        "height": max(hs) if hs else 0, "log": err[-300:]}
+    return _URL_START[path]
+
+
+def _url_start(path: str, headers: str | None) -> float:
+    """스트림의 첫 시각(start). 내려받은 mp4 는 이 시각을 0초로 맞춰 저장돼 있어서 그만큼 더해줘야 같은 장면."""
+    return url_info(path, headers)["start"]
 
 
 _HW_CHECKED: dict = {}
@@ -143,9 +189,10 @@ def grab_frame(path: str, t: float, scale_w: int | None = None) -> np.ndarray | 
     return None if img is None else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def grab_burst(path: str, t0: float, dur: float, fps: float, src: VideoInfo) -> list[tuple[float, np.ndarray]]:
+def grab_burst(path: str, t0: float, dur: float, fps: float, src: VideoInfo,
+               headers: str | None = None) -> list[tuple[float, np.ndarray]]:
     """t0부터 dur초를 원본 해상도로 fps장씩 (베스트 프레임 재선정용)."""
-    return list(iter_frames(path, fps, max(0.0, t0), t0 + dur, None, src.width, src))
+    return list(iter_frames(path, fps, max(0.0, t0), t0 + dur, None, src.width, src, headers))
 
 
 def audio_loudness(path: str, hop: float = 0.25, sr: int = 8000, start: float = 0.0,
