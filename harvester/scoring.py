@@ -43,8 +43,15 @@ def raw_variables(df: pd.DataFrame) -> pd.DataFrame:
     gaze_r = _mean(df, "eyeLookOutRight", "eyeLookInLeft")
     gaze_l = _mean(df, "eyeLookOutLeft", "eyeLookInRight")
     v["side_gaze"] = (gaze_r - gaze_l).abs()
+    v["eyeLookUp"] = _mean(df, "eyeLookUpLeft", "eyeLookUpRight")
+    v["brow_asym"] = (_bs(df, "browOuterUpLeft") - _bs(df, "browOuterUpRight")).abs()
+    v["mouthRoll"] = _mean(df, "mouthRollLower", "mouthRollUpper")
+    # 얼굴을 찡그려 쥐어짜는 정도 (눈 질끈 감을 때 같이 움직이는 근육)
+    v["scrunch"] = pd.concat([v["browDown"], v["sneer"],
+                              _mean(df, "cheekSquintLeft", "cheekSquintRight")], axis=1).max(axis=1)
     for k in ("yaw", "pitch", "roll"):
         v[k] = df[k] if k in df else np.nan
+    v = v.copy()
     v.loc[~face] = np.nan
     return v
 
@@ -58,11 +65,9 @@ def baseline(v: pd.DataFrame, fps: float, baseline_min: float) -> pd.DataFrame:
 
 def with_baseline(v: pd.DataFrame, base: pd.DataFrame) -> pd.DataFrame:
     d = (v - base).add_prefix("d_")
-    out = pd.concat([v, d], axis=1)
-    for k in ("yaw", "pitch", "roll"):
-        out[f"{k}_d"] = (v[k] - base[k]).abs()
-    out["head_move"] = out[["yaw_d", "pitch_d", "roll_d"]].max(axis=1)
-    return out
+    pose = pd.DataFrame({f"{k}_d": (v[k] - base[k]).abs() for k in ("yaw", "pitch", "roll")}, index=v.index)
+    pose["head_move"] = pose[["yaw_d", "pitch_d", "roll_d"]].max(axis=1)
+    return pd.concat([v, d, pose], axis=1).copy()
 
 
 def derive_variables(df: pd.DataFrame, fps: float, baseline_min: float) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -77,6 +82,9 @@ def _ramp(x: pd.Series, lo: float, hi: float) -> pd.Series:
     return ((x - lo) / (hi - lo)).clip(0, 1)
 
 
+_WARNED: set = set()
+
+
 def expression_scores(var: pd.DataFrame, spec: dict) -> pd.DataFrame:
     s = pd.DataFrame(index=var.index)
     for name, terms in spec.items():
@@ -85,8 +93,12 @@ def expression_scores(var: pd.DataFrame, spec: dict) -> pd.DataFrame:
             if key.startswith("_"):
                 continue
             if key not in var:
-                raise SystemExit(f"[설정 오류] 표정 '{name}' 의 변수 '{key}' 를 모르겠어요.")
-            parts.append(_ramp(var[key], float(rng[0]), float(rng[1])))
+                if key not in _WARNED:
+                    print(f"  (설정 확인: 표정 '{name}' 의 '{key}' 값을 이 영상에서 못 찾아서 그 표정은 건너뛰어요)")
+                    _WARNED.add(key)
+                parts.append(pd.Series(0.0, index=var.index))
+                continue
+            parts.append(_ramp(var[key], float(rng[0]), float(rng[1])).fillna(0.0))  # 값 없음 = 조건 불충족
         s[name] = pd.concat(parts, axis=1).min(axis=1).fillna(0.0) if parts else 0.0
     return s
 
@@ -112,7 +124,9 @@ def exaggeration(df: pd.DataFrame, var: pd.DataFrame, w: dict, fps: float) -> pd
     """'얼마나 과장되고 큼직한가' — 썸네일 각 점수.
     분류 확신도가 아니라 변화의 '크기'를 본다: 얼굴 찌그러짐, 입 크기, 고개, 몸 움직임, 손, 카메라로 다가옴, 소리."""
     face = df["face"].astype(bool)
-    bs = [c for c in df.columns if c.startswith("bs_") and c not in ("bs__neutral",)]
+    # 눈 깜빡임·시선 이동은 '과장'이 아니라서 제외 (말하다 눈 감은 컷이 위로 올라오는 것 방지)
+    bs = [c for c in df.columns if c.startswith("bs_") and c != "bs__neutral"
+          and not c.startswith(("bs_eyeBlink", "bs_eyeLook"))]
     x = df[bs].where(face)
     med = x.median()
     mad = (x - med).abs().median() * 1.4826 + 0.03
@@ -198,10 +212,13 @@ def select(df: pd.DataFrame, cfg: dict, fps: float) -> tuple[list[dict], pd.Data
             s = scores[name].to_numpy()
             # 분류는 '문턱'만 넘으면 되고, 순위는 과장도가 결정
             rank = exa * (0.6 + 0.4 * s)
-            rank = np.where(pct >= min_pct, rank, -1.0)
-            min_run = int(spec[name].get("_min_run", 1)) if isinstance(spec[name], dict) else 1
+            opt = spec[name] if isinstance(spec[name], dict) else {}
+            if not opt.get("_skip_exag_filter"):
+                rank = np.where(pct >= min_pct, rank, -1.0)
+            min_run = int(opt.get("_min_run", 1))
+            max_n = int(opt.get("_max", sel["max_per_category"]))
             for k in pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run,
-                                  sel["min_gap_sec"], sel["max_per_category"]):
+                                  sel["min_gap_sec"], max_n):
                 add(axis, name, k, s[k])
 
     # 큰리액션: 분류는 안 되지만 과장도 최상위인 순간

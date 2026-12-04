@@ -14,11 +14,11 @@ analysis:
 
 selection:
   min_gap_sec: 12        # 같은 폴더 안에서 이 간격보다 가까운 장면은 하나만
-  max_per_category: 25   # VOD 1개당 폴더별 최대 장수 (과장도 높은 순)
+  max_per_category: 30   # VOD 1개당 표정·손동작 종류별 최대 장수 (과장도 높은 순)
   dedup_hamming: 6       # 얼굴이 거의 같은 컷 제거 기준 (0~64, 높을수록 더 많이 제거)
   refine_window: 0.5     # 포착 시점 ±초 안에서 가장 선명하고 표정이 센 프레임을 다시 고름
   refine_fps: 12
-  min_exaggeration_pct: 75   # 과장도가 이 VOD 상위 25% 안에 드는 순간만 (높일수록 큼직한 것만 남음)
+  min_exaggeration_pct: 60   # 과장도가 이 VOD 상위 40% 안에 드는 순간만 (높일수록 큼직한 것만 남음)
   big_reactions: 40      # 분류는 안 되지만 과장도 최상위인 순간 수 ('큰리액션' 태그)
   save_full_frame: true  # 같은 컷의 원본 방송 화면 전체(1080 그대로)도 _원본프레임 폴더에 저장
 
@@ -40,6 +40,7 @@ exaggeration:
 # 모든 조건 점수 중 최솟값이 그 표정의 점수. min_score 이상이면 후보.
 # 변수 앞의 d_ 는 '이 스트리머의 평소 얼굴 대비 변화량' (무표정이 원래 웃상이어도 OK)
 # 사용 가능한 변수: README의 '변수 목록' 참고
+# 표정별 추가 옵션: _min_run(연속 몇 샘플 이상) · _max(방송당 최대 장수) · _skip_exag_filter(과장도 컷 무시)
 expressions:
   폭소:
     jawOpen: [0.22, 0.50]
@@ -59,6 +60,7 @@ expressions:
     d_browDown: [0.15, 0.45]
     d_tension: [0.08, 0.30]
     smile: [0.30, 0.10]
+    blink: [0.55, 0.35]   # 눈은 뜨고 있을 때 (꽉 감으면 눈질끈)
   시무룩:
     d_frown: [0.08, 0.30]
     d_browInnerUp: [0.08, 0.30]
@@ -73,13 +75,42 @@ expressions:
     blink_asym: [0.35, 0.65]
     blink_max: [0.50, 0.80]
   눈감음:
-    blink: [0.55, 0.80]
-    _min_run: 2           # 연속 2샘플(약 0.7초) 이상일 때만 (그냥 깜빡임 제외)
+    blink: [0.75, 0.92]   # 완전히 감은 것만 (반쯤 감긴 것 제외)
+    jawOpen: [0.25, 0.10] # 말하는 중이 아닐 때
+    _min_run: 4           # 1.3초 이상 계속 감고 있을 때만 (말하다 깜빡/찡긋 제외)
+    _skip_exag_filter: true  # 가만히 눈만 감아도 인정 (대신 방송당 몇 장만)
+    _max: 8
+  눈질끈:                 # 의도적으로 꽉 감고 인상 쓰기
+    blink: [0.55, 0.85]
+    d_scrunch: [0.12, 0.35]
+    _min_run: 2
   입내밀기:
     mouthPucker: [0.40, 0.75]
     _min_run: 2           # 말하다가 '우/오' 발음하는 순간 제외
   볼빵빵:
     cheekPuff: [0.20, 0.50]
+  신남:                   # 눈 동그랗게 뜨고 활짝 웃기
+    d_smile: [0.30, 0.60]
+    d_eyeWide: [0.05, 0.25]
+  어색웃음:               # 웃는데 눈썹은 난감
+    smile: [0.20, 0.45]
+    d_browInnerUp: [0.10, 0.30]
+  울먹:                   # 우는 표정
+    d_frown: [0.10, 0.30]
+    d_browInnerUp: [0.15, 0.40]
+    squint: [0.20, 0.45]
+    smile: [0.30, 0.10]
+  헉:                     # 입 동그랗게 + 눈 커짐
+    mouthFunnel: [0.25, 0.55]
+    d_eyeWide: [0.05, 0.25]
+  꾹참음:                 # 입술 안으로 말고 참기 (웃참·화참)
+    mouthRoll: [0.30, 0.60]
+    _min_run: 2
+  갸웃:                   # 한쪽 눈썹만 올림 (의심)
+    brow_asym: [0.20, 0.45]
+  눈굴림:                 # 눈 위로 굴리기 (한심·어이없음)
+    eyeLookUp: [0.40, 0.70]
+    blink: [0.40, 0.20]
   곁눈질:
     side_gaze: [0.35, 0.65]
     yaw_d: [15, 5]

@@ -241,11 +241,16 @@ def refine(seg: dict, pick: dict, row, base_row: pd.Series,
     in_n = inten / inten.max() if inten.max() > 0 else inten
     sh = np.array(sharp)
     sh_n = sh / sh.max() if sh.max() > 0 else sh
+    # 눈 감는 게 목적인 컷이 아니면, 반쯤 감긴 프레임은 피함 (썸네일에서 졸려 보임)
+    eye_tags = {"눈감음", "윙크", "눈질끈"}
+    blink_pen = np.zeros(len(var))
+    if not (set(pick.get("tags", [pick["category"]])) & eye_tags) and "blink" in var:
+        blink_pen = ((var["blink"].fillna(0).to_numpy() - 0.35) / 0.35).clip(0, 1)
     good = sc >= 0.5 * pick["score"]
     if not good.any():
-        k = int(np.argmin([abs(t - pick["t"]) for t, _ in burst]))
+        k = int(np.argmin([abs(t - pick["t"]) + 2 * bp for (t, _), bp in zip(burst, blink_pen)]))
     else:
-        total = np.where(good, 0.5 * sc + 0.6 * in_n + 0.25 * sh_n, -1)
+        total = np.where(good, 0.5 * sc + 0.6 * in_n + 0.25 * sh_n - 0.8 * blink_pen, -9)
         k = int(np.argmax(total))
     return burst[k][0], burst[k][1], feats[k], roi
 
