@@ -93,6 +93,7 @@ function chipOk(c){
   const k=chip; if(!k) return true;
   if(k==='__up') return c.dataset.v==='1'; if(k==='__dn') return c.dataset.v==='-1';
   if(k==='__md') return c.dataset.v==='0.5'; if(k==='__none') return c.dataset.v==='0';
+  if(k==='__calm') return c.dataset.calm==='1';
   return c.dataset.t.split('|').includes(k);
 }
 function order(){
@@ -383,6 +384,9 @@ def write_gallery(lib: str) -> str:
     e = html.escape
     filt = ['<button data-k="__up">👍</button>', '<button data-k="__md">🤷 애매</button>',
             '<button data-k="__none">평가 안 한 것</button>']
+    n_calm = sum(1 for p in picks if p.get("calm"))
+    if n_calm:
+        filt.append(f'<button data-k="__calm" title="몸은 차분한데 표정이 또렷한 컷">🌿 잔잔한 표정 {n_calm}</button>')
     filt += [f'<button data-k="{e(k)}">{e(k)} {v}</button>'
              for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
     cards = []
@@ -403,7 +407,7 @@ def write_gallery(lib: str) -> str:
         lk = (f' <span class="lk" title="취향 학습: 👍 받을 확률">♥{int(p["like"] * 100)}</span>'
               if p.get("like") is not None else "")
         cards.append(
-            f'<div class="c" data-i="{ci}" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
+            f'<div class="c" data-i="{ci}" data-calm="{1 if p.get("calm") else 0}" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
             f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'

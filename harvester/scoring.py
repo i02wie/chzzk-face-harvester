@@ -222,6 +222,10 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
                       "like": None if np.isnan(like[k]) else round(float(like[k]), 3),
                       "feat": {c: round(float(F.iat[k, j]), 4) for j, c in enumerate(F.columns)}})
 
+    # 잔잔한 컷 순위: 얼굴 표정은 분명한데 몸·고개·손·소리는 조용한 순간
+    body = (comps["motion"] + comps["head"] + 0.5 * comps["hands"] + 0.5 * comps["lean"] + comps["audio"]).to_numpy()
+    calm_rank = (0.4 + 0.6 * np.clip(comps["face"].to_numpy(), 0, 1)) / (1.0 + body)
+
     picks: list[dict] = []
     for axis, scores, thr, spec in (
         ("표정", ex, cfg["expression_min_score"], cfg["expressions"]),
@@ -245,9 +249,24 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
             common = float(sel.get("common_rate", 0.02))
             if rate > common:
                 max_n = min(max_n, max(3, int(round(sel["max_per_category"] * common / rate))))
-            for k in pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run,
-                                  sel["min_gap_sec"], max_n):
+            # 자리의 일부(calm_share)는 '과장도'가 아니라 '표정이 얼마나 또렷한지'로 채움
+            # → 크게 움직이지 않아도 표정이 분명한 잔잔한 컷도 남음
+            calm = 0.0 if (opt.get("_skip_exag_filter") or axis != "표정") else float(sel.get("calm_share", 0))
+            n_main = max_n - int(round(max_n * calm))
+            gap = sel["min_gap_sec"]
+            chosen = pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run, gap, n_main)
+            for k in chosen:
                 add(axis, name, k, s[k])
+            target = len(chosen) + (max_n - n_main)
+            if target > len(chosen):
+                rank2 = np.where(skip, -1.0, s * calm_rank * boost)
+                for k in pick_moments(t, np.where(rank2 >= 0, s, 0), rank2, thr, min_run, gap, max_n * 4):
+                    if len(chosen) >= target:
+                        break
+                    if all(abs(t[k] - t[c]) >= gap for c in chosen):
+                        chosen.append(k)
+                        add(axis, name, k, s[k])
+                        picks[-1]["calm"] = True
 
     # 큰리액션: 분류는 안 되지만 과장도 최상위인 순간
     n_big = int(sel.get("big_reactions", 0))

@@ -292,8 +292,13 @@ def open_gallery(root: str, lib: str) -> None:
     n = trash.purge_disliked(lib)
     if n:
         print(f"[정리] 👎 누른 {n}장을 갤러리에서 뺐어요 (원본은 그대로, 파일은 _cache/삭제됨 으로)")
-    write_gallery(lib)
     cfg = load_cfg()
+    try:
+        from harvester import importer
+        importer.retag(lib, cfg)               # 새로 생긴 표정 분류(예: 겁먹음)를 가져온 사진에도 반영
+    except Exception as e:
+        print(f"[가져온 사진] 표정 분류 다시 붙이기 건너뜀: {e}")
+    write_gallery(lib)
     url = server.gallery_url(root, lib, os.path.join(HERE, "models"), cfg)
     # 예전에 만든 완성본은 사람에 맞춰 한 번 다시 자르기 (뒤에서 조용히)
     import threading

@@ -258,6 +258,7 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
                       "roi": m["crop"], "face": m["face"], "source": m["src"], "crop_kind": m["kind"]})
     with open(old, "w", encoding="utf-8") as fh:
         json.dump(saved, fh, ensure_ascii=False, indent=1)
+    remember_rules(cd, cfg)
     try:
         os.rmdir(tmp_dir)
     except OSError:
@@ -269,3 +270,63 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
           + (f"  (얼굴 없는 사진 {skipped}장은 건너뜀)" if skipped else ""))
     print("   자른 방식: " + " · ".join(f"{k} {v}" for k, v in kinds.items()))
     return saved
+
+
+# 가져온 뒤에 새로 생긴 표정 분류 (rules.json 이 없는 예전 가져오기용)
+ADDED_LATER = {"겁먹음"}
+
+
+def _known_path(pj: str) -> str:
+    return os.path.join(os.path.dirname(pj), "rules.json")
+
+
+def remember_rules(cache_dir: str, cfg: dict) -> None:
+    """가져올 때 있던 표정 분류 목록을 저장 → 나중에 새로 생긴 분류만 덧붙일 수 있게."""
+    with open(os.path.join(cache_dir, "rules.json"), "w", encoding="utf-8") as f:
+        json.dump(sorted(cfg["expressions"]), f, ensure_ascii=False)
+
+
+def retag(lib: str, cfg: dict, verbose: bool = True) -> int:
+    """이미 가져온 사진에 '가져온 뒤 새로 생긴' 표정 분류를 덧붙이기 (저장해둔 수치로 계산, 재분석 없음).
+    기존 태그는 지우지 않고, 저장된 수치가 다 있는 표정만 계산해요. 파일 이름은 그대로."""
+    import glob
+    import pandas as pd
+    from . import scoring
+    thr = cfg["expression_min_score"]
+    changed = 0
+    for pj in glob.glob(os.path.join(lib, "_cache", "import_*", "picks.json")):
+        with open(pj, encoding="utf-8") as f:
+            picks = json.load(f)
+        rows = [{k[2:]: v for k, v in (p.get("feat") or {}).items() if k.startswith("v_")} for p in picks]
+        if not rows:
+            continue
+        var = pd.DataFrame(rows)
+        try:
+            with open(_known_path(pj), encoding="utf-8") as f:
+                known = set(json.load(f))
+        except (OSError, ValueError):
+            known = set(cfg["expressions"]) - ADDED_LATER
+        spec = {n: t for n, t in cfg["expressions"].items() if n not in known
+                and all(k.startswith("_") or k in var.columns for k in t)}
+        if not spec:
+            continue
+        if not spec:
+            continue
+        ex = scoring.expression_scores(var, spec)
+        n0 = changed
+        for i, p in enumerate(picks):
+            tags = list(p.get("tags") or [])
+            new = [c for c in ex.columns if ex.iat[i, ex.columns.get_loc(c)] >= thr and c not in tags]
+            if new:
+                tags = [t for t in tags if t != "모아둔것"] + new
+                p["tags"], p["category"] = tags, tags[0]
+                changed += 1
+        if changed > n0:
+            with open(pj + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(picks, f, ensure_ascii=False)
+            os.replace(pj + ".tmp", pj)
+        with open(_known_path(pj), "w", encoding="utf-8") as f:     # 이번에 본 분류는 다음부터 건너뜀
+            json.dump(sorted(known | set(spec)), f, ensure_ascii=False)
+    if verbose and changed:
+        print(f"[가져온 사진] {changed}장에 새 표정 분류를 붙였어요")
+    return changed

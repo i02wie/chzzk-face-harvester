@@ -383,7 +383,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
             saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct", "like", "feat")},
                           "t": round(t, 2), "time": fmt_time(t), "file": fname, "full_file": rel_full,
                           "vod_id": vid, "vod_title": vmeta.get("title"), "vod_url": vmeta.get("url"),
-                          "roi": crop, "face": face_n})
+                          "roi": crop, "face": face_n, "calm": bool(p.get("calm"))})
     finally:
         an.close()
     return saved

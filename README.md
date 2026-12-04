@@ -267,3 +267,19 @@ python harvest.py reselect library/스트리머명
 python harvest.py clean library/스트리머명 --workflow wf.json
 python harvest.py update
 ```
+
+
+## 잔잔한 표정도 같이 뽑기
+표정 종류마다 자리의 40%는 **큰 리액션 대신 '몸은 차분한데 표정은 또렷한' 컷**으로 채워요 (`selection.calm_share`).
+갤러리의 **🌿 잔잔한 표정** 칩으로 그것만 모아볼 수 있어요. 더 많이/적게 원하면 `config.yaml` 에:
+
+```yaml
+selection:
+  calm_share: 0.6     # 0 이면 예전처럼 큰 리액션 위주
+  big_reactions: 10   # 분류 안 되는 '큰리액션' 장수
+```
+
+바꾼 뒤 메뉴 **3) 다시 고르기** 를 누르면 재분석 없이 바로 반영돼요.
+
+## 겁먹음 (공포겜 반응)
+눈썹을 치켜올리고 눈을 동그랗게 뜬 채 위·옆을 보는 표정을 **겁먹음**으로 분류해요. 이미 가져온 사진에도 갤러리를 열 때 자동으로 붙어요.
