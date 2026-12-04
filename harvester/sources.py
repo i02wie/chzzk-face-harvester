@@ -149,21 +149,42 @@ def _ffmpeg_section(info: dict, start: float, end: float, out: str, label: str) 
 
 
 class _HookBar:
-    """yt-dlp 다운로드 진행률(%)을 막대로 표시."""
+    """yt-dlp 다운로드 진행률(%)을 막대로 표시.
+    조각 여러 개를 동시에 받을 때 여러 스레드가 한꺼번에 부르므로 잠금으로 보호하고,
+    막대 표시에서 문제가 나도 다운로드는 절대 멈추지 않게 함."""
 
     def __init__(self):
+        import threading
         self.bar = None
         self.name = None
+        self.lock = threading.Lock()
 
     def __call__(self, d):
+        try:
+            with self.lock:
+                self._update(d)
+        except Exception:
+            pass                                   # 진행 표시 오류는 무시 (다운로드는 계속)
+
+    def close(self):
+        with self.lock:
+            if self.bar is not None:
+                try:
+                    self.bar.close()
+                except Exception:
+                    pass
+            self.bar, self.name = None, None
+
+    def _update(self, d):
         from tqdm import tqdm
-        if d.get("status") == "downloading":
+        st = d.get("status")
+        if st == "downloading":
             name = d.get("filename")
-            if name != self.name:
-                if self.bar:
+            if self.bar is None or name != self.name:
+                if self.bar is not None:
                     self.bar.close()
                 self.name = name
-                kind = "영상" if d.get("info_dict", {}).get("vcodec", "none") != "none" else "소리"
+                kind = "영상" if (d.get("info_dict") or {}).get("vcodec", "none") != "none" else "소리"
                 self.bar = tqdm(total=100, desc=f"다운로드({kind})", dynamic_ncols=True,
                                 bar_format="{desc}: {percentage:3.0f}% |{bar}| {postfix} [경과 {elapsed}, 남은 {remaining}]")
             fc, fi = d.get("fragment_count"), d.get("fragment_index")
@@ -174,7 +195,7 @@ class _HookBar:
             spd = (d.get("speed") or 0) / 1e6
             self.bar.set_postfix_str(f"{got:.2f}GB {spd:.1f}MB/s", refresh=False)
             self.bar.refresh()
-        elif d.get("status") == "finished" and self.bar:
+        elif st == "finished" and self.bar is not None and d.get("filename") in (None, self.name):
             self.bar.n = 100
             self.bar.close()
             self.bar, self.name = None, None
@@ -275,9 +296,13 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
             print(f"[다운로드] {meta['title']}  (분석용 {ah}p"
                   + (f", 방송 {_hms(dur)} 분량" if dur else "")
                   + f") — 저장되는 사진은 {best_h}p 원본에서 따로 가져와요")
-            with yt_dlp.YoutubeDL(dict(lq_opts, progress_hooks=[_HookBar()])) as ydl:
-                lq_info = ydl.extract_info(source, download=False)
-                res = ydl.process_ie_result(lq_info, download=True)
+            hb = _HookBar()
+            try:
+                with yt_dlp.YoutubeDL(dict(lq_opts, progress_hooks=[hb])) as ydl:
+                    lq_info = ydl.extract_info(source, download=False)
+                    res = ydl.process_ie_result(lq_info, download=True)
+            finally:
+                hb.close()
             fp = (res.get("requested_downloads") or [{}])[0].get("filepath")
             if fp and os.path.exists(fp):
                 lq_mp4 = fp
@@ -291,8 +316,12 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
             h = info.get("height") or max((f.get("height") or 0) for f in (info.get("requested_formats") or [info]))
             print(f"[다운로드] {meta['title']}  (전체 {h}p 원본 화질"
                   + (f", 방송 {_hms(dur)} 분량" if dur else "") + ")")
-            with yt_dlp.YoutubeDL(dict(opts, progress_hooks=[_HookBar()])) as ydl:
-                res = ydl.process_ie_result(info, download=True)
+            hb = _HookBar()
+            try:
+                with yt_dlp.YoutubeDL(dict(opts, progress_hooks=[hb])) as ydl:
+                    res = ydl.process_ie_result(info, download=True)
+            finally:
+                hb.close()
             fp = (res.get("requested_downloads") or [{}])[0].get("filepath")
             if fp and os.path.abspath(fp) != os.path.abspath(full_mp4) and os.path.exists(fp):
                 full_mp4 = fp
