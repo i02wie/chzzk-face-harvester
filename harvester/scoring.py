@@ -120,7 +120,7 @@ def exclusive(scores: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(np.where(keep, arr, 0.0), index=scores.index, columns=scores.columns)
 
 
-def exaggeration(df: pd.DataFrame, var: pd.DataFrame, w: dict, fps: float) -> pd.Series:
+def exaggeration(df: pd.DataFrame, var: pd.DataFrame, w: dict, fps: float, return_parts: bool = False):
     """'얼마나 과장되고 큼직한가' — 썸네일 각 점수.
     분류 확신도가 아니라 변화의 '크기'를 본다: 얼굴 찌그러짐, 입 크기, 고개, 몸 움직임, 손, 카메라로 다가옴, 소리."""
     face = df["face"].astype(bool)
@@ -151,9 +151,13 @@ def exaggeration(df: pd.DataFrame, var: pd.DataFrame, w: dict, fps: float) -> pd
 
     audio = (df["audio_z"].clip(lower=0) / 3.0).clip(upper=2).fillna(0) if "audio_z" in df else 0
 
+    comps = pd.DataFrame({"face": expr, "mouth": mouth, "head": head, "motion": motion, "hands": hands,
+                          "lean": lean, "audio": audio if not np.isscalar(audio) else 0.0}, index=df.index).fillna(0)
     total = (w.get("face", 1.0) * expr + w.get("mouth", 0.6) * mouth + w.get("head", 0.5) * head
              + w.get("motion", 0.6) * motion + w.get("hands", 0.5) * hands + w.get("lean", 0.4) * lean
              + w.get("audio", 0.4) * audio)
+    if return_parts:
+        return total.fillna(0), comps
     return total.fillna(0)
 
 
@@ -185,23 +189,37 @@ def pick_moments(t: np.ndarray, score: np.ndarray, rank: np.ndarray, thr: float,
     return chosen
 
 
-def select(df: pd.DataFrame, cfg: dict, fps: float) -> tuple[list[dict], pd.DataFrame]:
-    """분류마다 '과장도'가 큰 순간을 우선으로 뽑는다."""
+def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = None,
+           exclude=None) -> tuple[list[dict], pd.DataFrame]:
+    """분류마다 '과장도'가 큰 순간을 우선으로 뽑는다. 취향 모델이 있으면 👍 받을 만한 컷을 더 위로.
+    exclude(t) -> True 이면 그 순간은 건너뜀 (👎 받은 컷)."""
+    from . import taste
     sel = cfg["selection"]
     var, base = derive_variables(df, fps, cfg["analysis"]["baseline_window_min"])
     if "audio_db" in df:
         df = df.assign(audio_z=audio_z(df["audio_db"], fps))
     ex = exclusive(expression_scores(var, cfg["expressions"]))
     ge = exclusive(gesture_scores(df, cfg["gestures"]))
-    exa = exaggeration(df, var, cfg.get("exaggeration", {}), fps).to_numpy()
+    exa_s, comps = exaggeration(df, var, cfg.get("exaggeration", {}), fps, return_parts=True)
+    exa = exa_s.to_numpy()
     # 과장도 백분위 (이 VOD 안에서 상위 몇 %인지) — 파일 이름 숫자
     pct = pd.Series(exa).rank(pct=True).to_numpy()
+    F = taste.feature_frame(var, comps, ex, ge, df)
+    if taste_model:
+        like = taste.predict(taste_model, F)            # 0~1: 👍 받을 확률
+        boost = 0.4 + 1.2 * like                         # 과장도 × 취향
+    else:
+        like = np.full(len(df), np.nan)
+        boost = np.ones(len(df))
+    skip = np.array([bool(exclude(x)) for x in df["t"].to_numpy()]) if exclude else np.zeros(len(df), bool)
     t = df["t"].to_numpy()
     min_pct = float(sel.get("min_exaggeration_pct", 0)) / 100
 
     def add(axis, name, k, cat_score):
         picks.append({"axis": axis, "category": name, "idx": int(k), "t": float(t[k]),
-                      "score": float(cat_score), "exag": float(exa[k]), "pct": float(pct[k])})
+                      "score": float(cat_score), "exag": float(exa[k]), "pct": float(pct[k]),
+                      "like": None if np.isnan(like[k]) else round(float(like[k]), 3),
+                      "feat": {c: round(float(F.iat[k, j]), 4) for j, c in enumerate(F.columns)}})
 
     picks: list[dict] = []
     for axis, scores, thr, spec in (
@@ -211,10 +229,14 @@ def select(df: pd.DataFrame, cfg: dict, fps: float) -> tuple[list[dict], pd.Data
         for name in scores.columns:
             s = scores[name].to_numpy()
             # 분류는 '문턱'만 넘으면 되고, 순위는 과장도가 결정
-            rank = exa * (0.6 + 0.4 * s)
+            rank = exa * (0.6 + 0.4 * s) * boost
             opt = spec[name] if isinstance(spec[name], dict) else {}
             if not opt.get("_skip_exag_filter"):
-                rank = np.where(pct >= min_pct, rank, -1.0)
+                ok = pct >= min_pct
+                if taste_model:                              # 취향상 확실히 좋아할 컷은 과장도 낮아도 살림
+                    ok = ok | (like >= 0.8)
+                rank = np.where(ok, rank, -1.0)
+            rank = np.where(skip, -1.0, rank)
             min_run = int(opt.get("_min_run", 1))
             max_n = int(opt.get("_max", sel["max_per_category"]))
             for k in pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run,
@@ -227,7 +249,8 @@ def select(df: pd.DataFrame, cfg: dict, fps: float) -> tuple[list[dict], pd.Data
         thr = float(np.quantile(exa, 0.97))
         taken = np.array([p["t"] for p in picks]) if picks else np.zeros(0)
         cnt = 0
-        for k in pick_moments(t, exa, exa, thr, 1, sel["min_gap_sec"] * 2, n_big * 3):
+        big_rank = np.where(skip, -1.0, exa * boost)
+        for k in pick_moments(t, np.where(skip, 0, exa), big_rank, thr, 1, sel["min_gap_sec"] * 2, n_big * 3):
             if taken.size and np.min(np.abs(taken - t[k])) < sel["min_gap_sec"]:
                 continue
             add("큰리액션", "큰리액션", k, 1.0)

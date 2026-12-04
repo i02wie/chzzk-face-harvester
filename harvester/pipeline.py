@@ -296,7 +296,22 @@ def _cam_crop(frame: np.ndarray, roi, box, cfg) -> tuple[np.ndarray, list[int]]:
 
 def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
            lib_dir: str) -> list[dict]:
-    picks, base = scoring.select(df, cfg, meta["fps"])
+    from . import taste
+    out_root = os.path.dirname(os.path.abspath(lib_dir))
+    model = taste.train(taste.all_votes(out_root))
+    fb = taste.load_feedback(lib_dir)
+    disliked = [v["t"] for v in fb if v["vote"] < 0 and v["vod_id"] == vmeta["id"]]
+    if model:
+        likes, dislikes = taste.top_traits(model)
+        print(f"[취향] 👍 {model['n_pos']} · 👎 {model['n_neg']} 학습 반영"
+              + (f" — 좋아함: {', '.join(likes)}" if likes else "")
+              + (f" / 싫어함: {', '.join(dislikes)}" if dislikes else ""))
+    else:
+        n = len(taste.all_votes(out_root))
+        if n:
+            print(f"[취향] 평가 {n}개 — 👍·👎 각각 {taste.MIN_EACH}개 이상이면 학습을 시작해요")
+    picks, base = scoring.select(df, cfg, meta["fps"], model,
+                                 exclude=(lambda x: any(abs(x - d) < 2.0 for d in disliked)) if disliked else None)
     moments = _merge_moments(picks)
     print(f"[선택] 장면 {len(moments)}개 → 장면마다 가장 크게 터진 프레임 다시 고르는 중…")
 
@@ -334,7 +349,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
             if save_full:
                 rel_full = f"_원본프레임/{fname}"
                 imwrite(os.path.join(lib_dir, rel_full), frame)
-            saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct")},
+            saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct", "like", "feat")},
                           "t": round(t, 2), "time": fmt_time(t), "file": fname, "full_file": rel_full,
                           "vod_id": vid, "vod_title": vmeta.get("title"), "vod_url": vmeta.get("url"),
                           "roi": crop})

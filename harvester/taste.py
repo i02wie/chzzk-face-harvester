@@ -1,0 +1,141 @@
+"""취향 학습: 갤러리에서 누른 👍/👎로 '내가 썸네일로 고르는 컷'을 배워서 순위에 반영.
+
+- 평가는 스트리머 폴더마다 _cache/feedback.json 에 쌓임
+- 학습은 모든 스트리머 폴더의 평가를 합쳐서 (특징이 각 스트리머의 평소 얼굴 대비 값이라 서로 통함)
+- 작은 로지스틱 회귀 (numpy만 사용). 평가가 적을 땐 강하게 규제해서 과하게 휘둘리지 않음
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+
+import numpy as np
+import pandas as pd
+
+MIN_EACH = 3          # 👍, 👎 각각 최소 몇 개부터 학습
+FEEDBACK = "feedback.json"
+
+
+# ── 특징 ─────────────────────────────────────────────────────
+
+VAR_KEYS = ["smile", "d_smile", "jawOpen", "eyeWide", "d_eyeWide", "blink", "squint", "browUp", "d_browUp",
+            "browDown", "d_browDown", "frown", "d_frown", "sneer", "tension", "mouthPucker", "cheekPuff",
+            "side_gaze", "head_move", "smile_asym", "brow_asym", "eyeLookUp", "mouthRoll", "scrunch"]
+
+
+def feature_frame(var: pd.DataFrame, comps: pd.DataFrame, ex: pd.DataFrame, ge: pd.DataFrame,
+                  df: pd.DataFrame) -> pd.DataFrame:
+    F = pd.DataFrame(index=var.index)
+    for c in comps.columns:
+        F[f"x_{c}"] = comps[c]
+    for k in VAR_KEYS:
+        if k in var:
+            F[f"v_{k}"] = var[k]
+    F["v_hands"] = (df["n_hands"] > 0).astype(float)
+    for c in ex.columns:
+        F[f"e_{c}"] = ex[c]
+    for c in ge.columns:
+        F[f"g_{c}"] = ge[c]
+    return F.fillna(0.0).astype(float)
+
+
+# ── 평가 저장/읽기 ───────────────────────────────────────────
+
+def feedback_path(lib: str) -> str:
+    return os.path.join(lib, "_cache", FEEDBACK)
+
+
+def load_feedback(lib: str) -> list[dict]:
+    try:
+        with open(feedback_path(lib), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def save_vote(lib: str, file: str, vote: int) -> dict | None:
+    """갤러리에서 누른 평가 저장. vote: 1(👍) / -1(👎) / 0(취소)."""
+    pick = None
+    for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
+        with open(pj, encoding="utf-8") as f:
+            for p in json.load(f):
+                if p.get("file") == file:
+                    pick = p
+                    break
+        if pick:
+            break
+    if pick is None:
+        return None
+    fb = [v for v in load_feedback(lib)
+          if not (v["vod_id"] == pick["vod_id"] and abs(v["t"] - pick["t"]) < 2.0)]
+    if vote:
+        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "vote": int(vote), "tags": pick.get("tags", []),
+                   "feat": pick.get("feat", {})})
+    os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
+    tmp = feedback_path(lib) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(fb, f, ensure_ascii=False)
+    os.replace(tmp, feedback_path(lib))
+    return {"ok": True, "n": len(fb)}
+
+
+def vote_of(feedback: list[dict], vod_id: str, t: float) -> int:
+    for v in feedback:
+        if v["vod_id"] == vod_id and abs(v["t"] - t) < 2.0:
+            return int(v["vote"])
+    return 0
+
+
+def all_votes(out_root: str) -> list[dict]:
+    out = []
+    for lib in glob.glob(os.path.join(out_root, "*")):
+        if os.path.isdir(os.path.join(lib, "_cache")):
+            out += [v for v in load_feedback(lib) if v.get("feat")]
+    return out
+
+
+# ── 학습 / 예측 ──────────────────────────────────────────────
+
+def train(votes: list[dict]) -> dict | None:
+    pos = sum(v["vote"] > 0 for v in votes)
+    neg = sum(v["vote"] < 0 for v in votes)
+    if pos < MIN_EACH or neg < MIN_EACH:
+        return None
+    names = sorted({k for v in votes for k in v["feat"]})
+    X = np.array([[float(v["feat"].get(k, 0.0)) for k in names] for v in votes])
+    y = np.array([1.0 if v["vote"] > 0 else 0.0 for v in votes])
+    mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
+    Z = (X - mu) / sd
+    lam = 4.0 / max(1.0, len(votes) / 20)        # 평가가 적을수록 강하게 규제
+    w, b = np.zeros(Z.shape[1]), float(np.log((pos + 1) / (neg + 1)))
+    wt = np.where(y > 0, len(y) / (2 * pos), len(y) / (2 * neg))   # 👍/👎 수가 달라도 균형
+    for _ in range(600):
+        p = 1 / (1 + np.exp(-(Z @ w + b)))
+        g = (p - y) * wt
+        w -= 0.1 * (Z.T @ g / len(y) + lam * w / len(y))
+        b -= 0.1 * g.mean()
+    acc = float((((Z @ w + b) > 0) == (y > 0.5)).mean())
+    return {"names": names, "mu": mu.tolist(), "sd": sd.tolist(), "w": w.tolist(), "b": b,
+            "n_pos": pos, "n_neg": neg, "train_acc": acc}
+
+
+def predict(model: dict, F: pd.DataFrame) -> np.ndarray:
+    X = np.column_stack([F[k].to_numpy() if k in F else np.zeros(len(F)) for k in model["names"]])
+    Z = (X - np.array(model["mu"])) / np.array(model["sd"])
+    return 1 / (1 + np.exp(-(Z @ np.array(model["w"]) + model["b"])))
+
+
+def top_traits(model: dict, n: int = 3) -> tuple[list[str], list[str]]:
+    """사람이 읽을 수 있게: 좋아하는 특징 / 싫어하는 특징."""
+    label = {"x_face": "얼굴 크게 찌그러짐", "x_mouth": "입 크게", "x_head": "고개 움직임", "x_motion": "몸 움직임",
+             "x_hands": "손 크게", "x_lean": "카메라로 다가옴", "x_audio": "소리 큼", "v_blink": "눈 감김",
+             "v_smile": "웃음", "v_jawOpen": "입 벌림", "v_eyeWide": "눈 크게", "v_browDown": "인상 씀",
+             "v_hands": "손 나옴", "v_side_gaze": "곁눈질", "v_head_move": "고개 돌림"}
+    pairs = sorted(zip(model["w"], model["names"]))
+
+    def nice(k):
+        return label.get(k) or (k[2:] if k[:2] in ("e_", "g_") else None)
+    likes = [nice(k) for w, k in reversed(pairs) if w > 0.05 and nice(k)][:n]
+    dislikes = [nice(k) for w, k in pairs if w < -0.05 and nice(k)][:n]
+    return likes, dislikes

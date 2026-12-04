@@ -241,6 +241,17 @@ def open_path(p: str) -> None:
         pass
 
 
+def open_gallery(root: str, lib: str) -> None:
+    """로컬 서버로 갤러리 열기 (👍/👎 저장되도록)."""
+    import webbrowser
+    from harvester import server
+    from harvester.gallery import write_gallery
+    write_gallery(lib)
+    url = server.gallery_url(root, lib)
+    print(f"[갤러리] {url}\n   👍/👎 누르는 동안 이 검은 창은 켜 두세요.")
+    webbrowser.open(url)
+
+
 def _libraries(root: str) -> list[str]:
     return sorted(d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_cache")))
 
@@ -262,9 +273,10 @@ def menu(parser) -> None:
         print("\n━━━━━━━━ 치지직 표정 수집기 ━━━━━━━━")
         print(" 1) 테스트로 짧게 수집  (방송 앞·중간·뒤 3분씩 4구간만 받아서)")
         print(" 2) 전체 수집")
-        print(" 3) 기준 바꿔서 다시 고르기  (config.yaml 고친 뒤)")
+        print(" 3) 다시 고르기  (👍/👎 평가나 config.yaml 바꾼 뒤 — 재분석 없이 몇 초)")
         print(" 4) 배경 지우기  (rembg / ComfyUI)")
-        print(" 5) 결과 폴더 열기")
+        print(" 5) 갤러리 열기  (👍/👎 평가 → 취향 학습)")
+        print(" 6) 결과 폴더 열기")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -287,13 +299,13 @@ def menu(parser) -> None:
                     args = [x for x in args if x != "--test"] + ["--start", s, "--end", e]
                 a = parser.parse_args(args)
                 for lib in a.func(a) or []:
-                    open_path(os.path.join(lib, "index.html"))
+                    open_gallery(root, lib)
             elif c == "3":
                 lib = _choose_library(root)
                 if lib:
                     a = parser.parse_args(["reselect", lib])
                     a.func(a)
-                    open_path(os.path.join(lib, "index.html"))
+                    open_gallery(root, lib)
             elif c == "4":
                 lib = _choose_library(root)
                 if not lib:
@@ -308,6 +320,10 @@ def menu(parser) -> None:
                 a.func(a)
                 open_path(os.path.join(lib, "_정리본"))
             elif c == "5":
+                lib = _choose_library(root)
+                if lib:
+                    open_gallery(root, lib)
+            elif c == "6":
                 os.makedirs(root, exist_ok=True)
                 open_path(root)
             elif c == "0":
