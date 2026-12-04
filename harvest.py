@@ -104,6 +104,58 @@ def make_ranges(a):
     return None
 
 
+def _fmt_dur(sec: float) -> str:
+    sec = int(round(sec))
+    h, m, s_ = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}시간 {m}분" if h else (f"{m}분 {s_}초" if m else f"{s_}초")
+
+
+def _speed_file(out_root: str) -> str:
+    return os.path.join(out_root, "_속도기록.json")
+
+
+def _load_speed(out_root: str) -> list:
+    try:
+        with open(_speed_file(out_root), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def estimate_text(rec: dict, hours: float = 8.0) -> str:
+    """측정된 속도로 N시간 방송 전체 소요 시간 예상."""
+    dl = rec.get("dl_per_hour")
+    an = rec["an_per_hour"] * hours
+    ex = rec["ex_sec"] * min(4.0, hours / max(rec["video_h"], 0.05))
+    parts = []
+    if dl:
+        parts.append(f"다운로드 약 {_fmt_dur(dl * hours)}")
+    parts += [f"분석 약 {_fmt_dur(an)}", f"저장 약 {_fmt_dur(ex)}"]
+    total = (dl or 0) * hours + an + ex
+    return f"{hours:g}시간 방송 전체: " + " + ".join(parts) + f"  ≈ 총 {_fmt_dur(total)} (이 PC 기준)"
+
+
+def report_speed(out_root: str, dl_sec: float | None, run: dict) -> None:
+    if not run.get("video_sec"):
+        return
+    vh = run["video_sec"] / 3600
+    rec = {"video_h": vh, "an_per_hour": run["analyze_sec"] / vh, "ex_sec": run.get("export_sec", 0),
+           "dl_per_hour": (dl_sec / vh) if dl_sec and dl_sec > 5 else None}
+    print(f"\n[소요 시간] 영상 {_fmt_dur(run['video_sec'])} 분량 → "
+          + (f"다운로드 {_fmt_dur(dl_sec)} · " if rec["dl_per_hour"] else "")
+          + f"분석 {_fmt_dur(run['analyze_sec'])} · 저장 {_fmt_dur(rec['ex_sec'])}")
+    if not rec["dl_per_hour"]:
+        old = next((r for r in reversed(_load_speed(out_root)) if r.get("dl_per_hour")), None)
+        rec["dl_per_hour"] = old["dl_per_hour"] if old else None
+    print(f"[예상] {estimate_text(rec)}")
+    hist = (_load_speed(out_root) + [rec])[-5:]
+    try:
+        with open(_speed_file(out_root), "w", encoding="utf-8") as f:
+            json.dump(hist, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
 def cmd_run(a):
     from harvester import pipeline, sources, video
     video.require_ffmpeg()
@@ -116,7 +168,10 @@ def cmd_run(a):
     libs = []
     for src in read_sources(a.sources):
         print(f"\n━━ {src}")
+        import time
+        t0 = time.time()
         segments, vmeta = sources.fetch(src, a.out, a.cookies_from_browser, a.max_height, ranges)
+        dl_sec = time.time() - t0
         channel = a.channel
         if ranges:
             # 구간 분석 결과는 전체 분석 캐시와 섞이지 않게 따로
@@ -130,6 +185,7 @@ def cmd_run(a):
             f"{sources._hms(g['offset'] + g['start'])}~{sources._hms(g['offset'] + g['end'])}" for g in segments))
         libs.append(pipeline.run_one(segments, vmeta, cfg, models, a.out, channel,
                                      pipeline.parse_roi(a.roi), a.reanalyze))
+        report_speed(a.out, dl_sec, pipeline.LAST_RUN)
         if a.delete_video and vmeta.get("url"):
             for f in {g["file"] for g in segments}:
                 os.remove(f)
@@ -216,6 +272,9 @@ def menu(parser) -> None:
             return
         try:
             if c in ("1", "2"):
+                recs = _load_speed(root)
+                if c == "2" and recs:
+                    print("  " + estimate_text(recs[-1]))
                 url = input("치지직 다시보기 주소 (여러 개면 띄어쓰기로): ").strip().split()
                 if not url:
                     continue
@@ -282,7 +341,7 @@ def build_parser():
     r.add_argument("--test-minutes", type=float, default=3, help="테스트 구간 하나 길이(분, 기본 3)")
     r.add_argument("--fps", type=float, help="초당 분석 프레임 (설정값 덮어쓰기)")
     r.add_argument("--roi", default="auto", help="캠 영역: auto | full | x,y,w,h (원본 픽셀)")
-    r.add_argument("--max-height", type=int, default=1080, help="다운로드 최대 해상도")
+    r.add_argument("--max-height", type=int, default=None, help="다운로드 최대 해상도 (기본: 제한 없음 = 최고 화질)")
     r.add_argument("--cookies-from-browser", help="성인/구독자 전용 VOD: chrome, edge, firefox …")
     r.add_argument("--reanalyze", action="store_true", help="캐시 무시하고 다시 분석")
     r.add_argument("--delete-video", action="store_true", help="끝나면 받은 영상 삭제 (reselect 불가)")

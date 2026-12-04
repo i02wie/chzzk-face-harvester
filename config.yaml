@@ -8,7 +8,7 @@
 #
 # selection:
 #   min_exaggeration_pct: 85     # 더 큼직한 것만 (기본 75)
-#   best_of: 50                  # 썸넬각 폴더 장수
+#   save_full_frame: false       # 원본 전체 프레임은 저장 안 함
 #
 # expressions:
 #   폭소:

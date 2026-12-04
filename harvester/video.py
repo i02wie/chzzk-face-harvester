@@ -12,6 +12,7 @@ import numpy as np
 
 FFMPEG = "ffmpeg"
 FFPROBE: str | None = "ffprobe"
+HWACCEL = True   # 그래픽카드로 영상 디코딩 (없으면 ffmpeg가 알아서 CPU로)
 
 
 def require_ffmpeg() -> None:
@@ -92,12 +93,17 @@ def iter_frames(path: str, fps: float, start: float, end: float,
     out_w = _even(min(out_w, rw))
     out_h = _even(rh * out_w / rw)
     vf = f"{crop_filter(roi)}fps={fps},scale={out_w}:{out_h}"
-    cmd = [FFMPEG, "-v", "error", "-ss", f"{start:.3f}", "-i", path,
+    hw = ["-hwaccel", "auto"] if HWACCEL else []
+    cmd = [FFMPEG, "-v", "error", *hw, "-ss", f"{start:.3f}", "-i", path,
            "-t", f"{max(0.0, end - start):.3f}", "-an", "-vf", vf,
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 7)
     n = out_w * out_h * 3
     i = 0
+    if HWACCEL and not _hw_ok(path):
+        globals()["HWACCEL"] = False
+        yield from iter_frames(path, fps, start, end, roi, out_w, src)
+        return
     try:
         while True:
             buf = proc.stdout.read(n)
@@ -109,6 +115,19 @@ def iter_frames(path: str, fps: float, start: float, end: float,
         proc.stdout.close()
         proc.kill()
         proc.wait()
+
+
+_HW_CHECKED: dict = {}
+
+
+def _hw_ok(path: str) -> bool:
+    """하드웨어 디코딩이 이 영상에서 문제없이 되는지 한 번만 확인."""
+    if path in _HW_CHECKED:
+        return _HW_CHECKED[path]
+    r = subprocess.run([FFMPEG, "-v", "error", "-hwaccel", "auto", "-i", path, "-frames:v", "3",
+                        "-f", "null", "-"], capture_output=True)
+    _HW_CHECKED[path] = r.returncode == 0
+    return _HW_CHECKED[path]
 
 
 def grab_frame(path: str, t: float, scale_w: int | None = None) -> np.ndarray | None:

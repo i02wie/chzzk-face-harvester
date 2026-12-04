@@ -100,8 +100,88 @@ def _segments_for_file(path: str, ranges) -> list[dict]:
     return [{"file": path, "offset": 0.0, "start": max(0.0, s), "end": min(dur, e)} for s, e in rs]
 
 
+def _ffmpeg_section(info: dict, start: float, end: float, out: str, label: str) -> bool:
+    """치지직 스트림에서 [start, end] 구간만 ffmpeg로 바로 받기 (재인코딩 없음, % 진행 표시)."""
+    import subprocess
+    from tqdm import tqdm
+    from . import video
+    video.require_ffmpeg()
+    fmts = info.get("requested_formats") or [info]
+    if not all(f.get("url") for f in fmts):
+        return False
+    cmd = [video.FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+    for f in fmts:
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or {}).items())
+        if hdr:
+            cmd += ["-headers", hdr]
+        cmd += ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", f["url"]]
+    if len(fmts) >= 2:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0?"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    tmp = out + ".part"
+    cmd += ["-c", "copy", "-f", "mp4", tmp]
+    dur = end - start
+    bar = tqdm(total=round(dur), unit="초", desc=label, dynamic_ncols=True,
+               bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}초 [경과 {elapsed}, 남은 {remaining}]")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
+    for line in proc.stdout:
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            try:
+                sec = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            bar.n = round(min(dur, max(0.0, sec)))
+            bar.refresh()
+    proc.wait()
+    err = proc.stderr.read()
+    if proc.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 10000:
+        bar.n = round(dur)
+        bar.close()
+        os.replace(tmp, out)
+        return True
+    bar.close()
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    print(f"  (ffmpeg 직접 받기 실패: {err.strip()[:200]})")
+    return False
+
+
+class _HookBar:
+    """yt-dlp 다운로드 진행률(%)을 막대로 표시."""
+
+    def __init__(self):
+        self.bar = None
+        self.name = None
+
+    def __call__(self, d):
+        from tqdm import tqdm
+        if d.get("status") == "downloading":
+            name = d.get("filename")
+            if name != self.name:
+                if self.bar:
+                    self.bar.close()
+                self.name = name
+                kind = "영상" if d.get("info_dict", {}).get("vcodec", "none") != "none" else "소리"
+                self.bar = tqdm(total=100, desc=f"다운로드({kind})", dynamic_ncols=True,
+                                bar_format="{desc}: {percentage:3.0f}% |{bar}| {postfix} [경과 {elapsed}, 남은 {remaining}]")
+            fc, fi = d.get("fragment_count"), d.get("fragment_index")
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+            pct = (fi / fc * 100) if fc and fi else (d.get("downloaded_bytes", 0) / tot * 100 if tot else 0)
+            self.bar.n = min(100.0, round(pct, 1))
+            got = (d.get("downloaded_bytes") or 0) / 1e9
+            spd = (d.get("speed") or 0) / 1e6
+            self.bar.set_postfix_str(f"{got:.2f}GB {spd:.1f}MB/s", refresh=False)
+            self.bar.refresh()
+        elif d.get("status") == "finished" and self.bar:
+            self.bar.n = 100
+            self.bar.close()
+            self.bar, self.name = None, None
+
+
 def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
-          max_height: int = 1080, ranges=None) -> tuple[list[dict], dict]:
+          max_height: int | None = None, ranges=None) -> tuple[list[dict], dict]:
     """URL이면 yt-dlp로 받고, 로컬 파일이면 그대로 사용.
     ranges: (영상길이) -> [(시작초, 끝초), ...] 함수. 주면 그 구간만 받아서 분석 (URL이면 구간만 다운로드).
     반환: (분석 구간 목록, 메타). 구간 = {file, offset(방송 기준 시각 = 파일 0초), start, end(파일 기준)}"""
@@ -119,7 +199,9 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,          # 진행 표시는 DownloadWatcher가 담당
-        "format": f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b",
+        # 기본: 올라와 있는 가장 높은 화질 (치지직 다시보기는 보통 1080p)
+        "format": (f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b" if max_height
+                   else "bv*+ba/b"),
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(dl_dir, "%(id)s.%(ext)s"),
         "concurrent_fragment_downloads": 8,
@@ -146,35 +228,47 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
     full_mp4 = os.path.join(dl_dir, f"{vid}.mp4")
     if rs and not os.path.exists(full_mp4):
         # 구간만 받기 (전체 몇 GB를 받지 않아도 됨)
-        from yt_dlp.utils import download_range_func
-        sec_opts = dict(opts,
-                        outtmpl=os.path.join(dl_dir, "%(id)s_%(section_start)d-%(section_end)d.%(ext)s"),
-                        download_ranges=download_range_func(None, rs),
-                        force_keyframes_at_cuts=False)  # 재인코딩 없이 그대로 잘라 받기 (빠름, 시각 ±1~2초)
-        print(f"[다운로드] {meta['title']}  — {len(rs)}개 구간만: "
+        h = info.get("height") or max((f.get("height") or 0) for f in (info.get("requested_formats") or [info]))
+        print(f"[다운로드] {meta['title']}  — {len(rs)}개 구간만 ({h}p 원본 화질): "
               + ", ".join(f"{_hms(s)}~{_hms(e)}" for s, e in rs))
-        try:
-            with DownloadWatcher(dl_dir, "구간 다운로드 중"), yt_dlp.YoutubeDL(sec_opts) as ydl:
-                res = ydl.process_ie_result(info, download=True)
-            segments = []
-            for d in res.get("requested_downloads") or []:
-                fp = d.get("filepath") or d.get("_filename")
-                if fp and os.path.exists(fp):
-                    segments.append({"file": os.path.abspath(fp), "offset": float(d.get("section_start") or 0),
-                                     "start": 0.0, "end": None})
-            segments.sort(key=lambda g: g["offset"])
-            if not segments:
-                raise RuntimeError("구간 파일이 만들어지지 않음")
-        except Exception as e:  # 구간 다운로드가 안 되는 VOD면 전체를 받아서 구간만 분석
-            print(f"  구간 다운로드 실패({e}) → 전체를 받은 뒤 구간만 분석할게요")
-            segments = None
+        segments = []
+        for i, (s0, e0) in enumerate(rs, 1):
+            out = os.path.join(dl_dir, f"{safe_name(vid, 40)}_{int(s0)}-{int(e0)}.mp4")
+            ok = os.path.exists(out) or _ffmpeg_section(info, s0, e0, out, f"구간 {i}/{len(rs)}")
+            if not ok:
+                segments = None
+                break
+            segments.append({"file": os.path.abspath(out), "offset": float(s0), "start": 0.0, "end": None})
+        if segments is None:
+            # 직접 받기가 안 되면 yt-dlp 구간 다운로드로 한 번 더
+            from yt_dlp.utils import download_range_func
+            sec_opts = dict(opts,
+                            outtmpl=os.path.join(dl_dir, "%(id)s_%(section_start)d-%(section_end)d.%(ext)s"),
+                            download_ranges=download_range_func(None, rs),
+                            force_keyframes_at_cuts=False)
+            try:
+                with DownloadWatcher(dl_dir, "구간 다운로드 중"), yt_dlp.YoutubeDL(sec_opts) as ydl:
+                    res = ydl.process_ie_result(info, download=True)
+                segments = []
+                for d in res.get("requested_downloads") or []:
+                    fp = d.get("filepath") or d.get("_filename")
+                    if fp and os.path.exists(fp):
+                        segments.append({"file": os.path.abspath(fp), "offset": float(d.get("section_start") or 0),
+                                         "start": 0.0, "end": None})
+                segments.sort(key=lambda g: g["offset"])
+                if not segments:
+                    raise RuntimeError("구간 파일이 만들어지지 않음")
+            except Exception as e:  # 구간 다운로드가 안 되는 VOD면 전체를 받아서 구간만 분석
+                print(f"  구간 다운로드 실패({e}) → 전체를 받은 뒤 구간만 분석할게요")
+                segments = None
 
     if segments is None:
         if not os.path.exists(full_mp4):
             dur = info.get("duration")
-            print(f"[다운로드] {meta['title']}  (전체"
-                  + (f", 방송 {_hms(dur)} 분량 — 1080p 기준 대략 시간당 1~2GB" if dur else "") + ")")
-            with DownloadWatcher(dl_dir, "다운로드 중"), yt_dlp.YoutubeDL(opts) as ydl:
+            h = info.get("height") or max((f.get("height") or 0) for f in (info.get("requested_formats") or [info]))
+            print(f"[다운로드] {meta['title']}  (전체 {h}p 원본 화질"
+                  + (f", 방송 {_hms(dur)} 분량" if dur else "") + ")")
+            with yt_dlp.YoutubeDL(dict(opts, progress_hooks=[_HookBar()])) as ydl:
                 res = ydl.process_ie_result(info, download=True)
             fp = (res.get("requested_downloads") or [{}])[0].get("filepath")
             if fp and os.path.abspath(fp) != os.path.abspath(full_mp4) and os.path.exists(fp):

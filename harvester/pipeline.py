@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 
 import cv2
 import numpy as np
@@ -69,7 +68,8 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
     last_roi, last_print = None, None
     total = int(sum(g["end"] - g["start"] for g in segments) * fps)
     print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — 막대 오른쪽에 남은 시간이 나와요")
-    bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True)
+    bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True,
+               bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}")
     try:
         for si, g in enumerate(segments):
             path, off, info = g["file"], float(g["offset"]), infos[g["file"]]
@@ -252,68 +252,90 @@ def refine(seg: dict, pick: dict, row, base_row: pd.Series,
 
 # ── 3) 내보내기 ──────────────────────────────────────────────
 
+def _merge_moments(picks: list[dict], gap: float = 2.0) -> list[dict]:
+    """같은 순간(±gap초)에 여러 분류가 잡히면 한 장으로 합치고 태그만 모음."""
+    order = {"표정": 0, "손동작": 1, "큰리액션": 2}
+    out: list[dict] = []
+    for p in sorted(picks, key=lambda p: -p["exag"]):
+        hit = next((m for m in out if abs(m["t"] - p["t"]) < gap), None)
+        if hit:
+            for tg in [p["category"]] + p.get("tags", []):
+                if tg not in hit["tags"]:
+                    hit["tags"].append(tg)
+            continue
+        out.append({**p, "tags": [p["category"]] + [x for x in p.get("tags", []) if x != p["category"]]})
+    for m in out:
+        m["tags"].sort(key=lambda tg: 9 if tg == "큰리액션" else 0)
+        if len(m["tags"]) > 1 and "큰리액션" in m["tags"]:
+            m["tags"].remove("큰리액션")
+        m["_order"] = order.get(m["axis"], 9)
+    return out
+
+
+def _cam_crop(frame: np.ndarray, roi, box, cfg) -> tuple[np.ndarray, list[int]]:
+    """캠 영역만 잘라냄. 캠을 못 찾아 화면 전체가 잡혀 있으면 얼굴 기준으로 잘라냄."""
+    H, W = frame.shape[:2]
+    rx, ry, rw, rh = roi
+    if box and rw * rh > 0.6 * W * H:
+        x0, y0, x1, y1 = box
+        fw, fh = x1 - x0, y1 - y0
+        if fw < 0.22 * W:
+            a = cfg["analysis"]
+            cw, ch = fw * float(a["roi_expand_x"]), fh * float(a["roi_expand_y"])
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 + 0.35 * fh
+            rx = int(np.clip(cx - cw / 2, 0, max(0, W - cw)))
+            ry = int(np.clip(cy - ch / 2, 0, max(0, H - ch)))
+            rw, rh = int(min(W - rx, cw)), int(min(H - ry, ch))
+    return frame[ry:ry + rh, rx:rx + rw], [rx, ry, rw, rh]
+
+
 def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
            lib_dir: str) -> list[dict]:
     picks, base = scoring.select(df, cfg, meta["fps"])
-    print(f"[선택] 후보 {len(picks)}장 → 베스트 프레임 다시 고르는 중…")
+    moments = _merge_moments(picks)
+    print(f"[선택] 장면 {len(moments)}개 → 장면마다 가장 크게 터진 프레임 다시 고르는 중…")
 
     an = Analyzer(models, video_mode=False)
-    hashes: dict[str, list[int]] = {}
+    hashes: list[tuple[int, set]] = []
     saved = []
     vid = vmeta["id"]
+    save_full = bool(cfg["selection"].get("save_full_frame", False))
     try:
-        for p in tqdm(sorted(picks, key=lambda x: x["t"]), desc="저장", unit="장", dynamic_ncols=True):
+        for p in tqdm(sorted(moments, key=lambda x: x["t"]), desc="저장", unit="장", dynamic_ncols=True,
+                      bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}] {postfix}"):
             row = df.iloc[p["idx"]]
             seg = meta["segments"][int(row.get("seg", 0)) if "seg" in row else 0]
             res = refine(seg, p, row, base.iloc[p["idx"]], cfg, an)
             if res is None:
                 continue
             t, frame, feat, roi = res
-            rx, ry, rw, rh = roi
-            cam = frame[ry:ry + rh, rx:rx + rw]
             box = _face_px(feat, roi) or _face_px(row.to_dict(), roi)
-            key = f"{p['axis']}/{p['category']}"
             if box:
                 x0, y0, x1, y1 = box
                 fc = cv2.cvtColor(frame[max(0, y0):y1, max(0, x0):x1], cv2.COLOR_RGB2GRAY)
                 if fc.size:
                     h = dhash(fc)
-                    if any(hamming(h, o) <= cfg["selection"]["dedup_hamming"] for o in hashes.get(key, [])):
+                    tg = set(p["tags"])
+                    if any(hamming(h, o) <= cfg["selection"]["dedup_hamming"] and (tg & ot) for o, ot in hashes):
                         continue
-                    hashes.setdefault(key, []).append(h)
+                    hashes.append((h, tg))
+            cam, crop = _cam_crop(frame, roi, box, cfg)
 
-            sub = "큰리액션" if p["axis"] == "큰리액션" else os.path.join(p["axis"], p["category"])
-            # 끝 숫자 = 과장도 (이 VOD 안에서 상위 몇 %인지, 99 = 상위 1%)
-            fname = f"{vid}_{fmt_time(t)}_{min(99, int(p['pct'] * 100)):02d}.png"
-            rel = os.path.join(sub, fname)
-            imwrite(os.path.join(lib_dir, rel), cam)
+            # 이름: 과장도_태그_시각_VOD.png  → 이름순 정렬 = 큰 리액션 순
+            pct = min(99, int(p["pct"] * 100))
+            fname = f"{pct:02d}_{'-'.join(p['tags'][:3])}_{fmt_time(t)}_{vid}.png"
+            imwrite(os.path.join(lib_dir, fname), cam)
             rel_full = None
-            if (rw, rh) != (seg["width"], seg["height"]):
-                rel_full = os.path.join("_원본프레임", sub, fname)
+            if save_full:
+                rel_full = f"_원본프레임/{fname}"
                 imwrite(os.path.join(lib_dir, rel_full), frame)
             saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct")},
-                          "t": round(t, 2), "time": fmt_time(t), "file": rel.replace(os.sep, "/"),
-                          "full_file": rel_full.replace(os.sep, "/") if rel_full else None,
+                          "t": round(t, 2), "time": fmt_time(t), "file": fname, "full_file": rel_full,
                           "vod_id": vid, "vod_title": vmeta.get("title"), "vod_url": vmeta.get("url"),
-                          "roi": list(roi)})
+                          "roi": crop})
     finally:
         an.close()
-
-    # 썸넬각: 분류 상관없이 과장도 최상위 컷을 한 폴더에 모아두기
-    n_best = int(cfg["selection"].get("best_of", 0))
-    best, used_t = [], []
-    for e in sorted(saved, key=lambda e: -e["exag"]):
-        if len(best) >= n_best:
-            break
-        if any(abs(e["t"] - u) < 3 for u in used_t):
-            continue
-        used_t.append(e["t"])
-        rel = "썸넬각/" + os.path.basename(e["file"])
-        os.makedirs(os.path.join(lib_dir, "썸넬각"), exist_ok=True)
-        shutil.copyfile(os.path.join(lib_dir, e["file"]), os.path.join(lib_dir, rel))
-        best.append({**e, "axis": "썸넬각", "category": "썸넬각", "file": rel,
-                     "tags": [e["category"]] + [t for t in e["tags"] if t != e["category"]]})
-    return saved + best
+    return saved
 
 
 # ── 전체 실행 ────────────────────────────────────────────────
@@ -338,10 +360,24 @@ def remove_previous(lib: str, vid: str) -> None:
                     fp = os.path.join(lib, p[k])
                     if os.path.exists(fp):
                         os.remove(fp)
+    # 예전 버전의 분류 폴더(표정/손동작/썸넬각 등)가 비었으면 정리
+    for dp, dns, fns in sorted(os.walk(lib, topdown=False), key=lambda x: -len(x[0])):
+        if dp != lib and not os.path.basename(dp).startswith("_cache") and "_cache" not in dp.split(os.sep):
+            try:
+                if not os.listdir(dp):
+                    os.rmdir(dp)
+            except OSError:
+                pass
+
+
+LAST_RUN: dict = {}
 
 
 def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root: str,
             channel: str | None, roi_opt, reanalyze: bool) -> str:
+    import time
+    LAST_RUN.clear()
+    t_start = time.time()
     lib = library_dir(out_root, vmeta, channel)
     cd = cache_dir(lib, vmeta["id"])
     os.makedirs(cd, exist_ok=True)
@@ -354,6 +390,8 @@ def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root
             meta = json.load(f)["analysis"]
     else:
         df, meta = analyze_video(segments, cfg, models, roi_opt)
+        LAST_RUN["analyze_sec"] = time.time() - t_start
+        LAST_RUN["video_sec"] = sum(float(g["end"]) - float(g["start"]) for g in meta["segments"])
         save_cam_preview(meta.pop("_preview", []), os.path.join(cd, "캠인식_확인.png"))
         df.to_csv(feat_p, index=False, float_format="%.4f")
         with open(meta_p, "w", encoding="utf-8") as f:
@@ -366,12 +404,13 @@ def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root
     if missing:
         raise SystemExit(f"원본 영상이 없어서 저장할 수 없어요: {missing[0]}")
     remove_previous(lib, vmeta["id"])
+    t_ex = time.time()
     saved = export(df, meta, vmeta, cfg, models, lib)
+    LAST_RUN["export_sec"] = time.time() - t_ex
     with open(os.path.join(cd, "picks.json"), "w", encoding="utf-8") as f:
         json.dump(saved, f, ensure_ascii=False, indent=2)
     write_gallery(lib)
-    counts = pd.Series([s["category"] for s in saved]).value_counts() if saved else pd.Series(dtype=int)
+    counts = pd.Series([tg for s in saved for tg in s["tags"]]).value_counts() if saved else pd.Series(dtype=int)
     print(f"[완료] {len(saved)}장 저장 → {lib}")
-    for k, v in counts.items():
-        print(f"   {k}: {v}")
+    print("   " + " · ".join(f"{k} {v}" for k, v in counts.items()))
     return lib
