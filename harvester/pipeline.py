@@ -319,7 +319,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
     disliked = [v["t"] for v in fb if v["vote"] < 0 and v["vod_id"] == vmeta["id"]]
     if model:
         likes, dislikes = taste.top_traits(model)
-        print(f"[취향] 👍 {model['n_pos']} · 👎 {model['n_neg']} 학습 반영"
+        print(f"[취향] 👍 {model['n_pos']} · 🤷 {model.get('n_mid', 0)} · 👎 {model['n_neg']} 학습 반영"
               + (f" — 좋아함: {', '.join(likes)}" if likes else "")
               + (f" / 싫어함: {', '.join(dislikes)}" if dislikes else ""))
     else:

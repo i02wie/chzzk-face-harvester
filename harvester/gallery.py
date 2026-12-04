@@ -33,6 +33,7 @@ padding:5px 0;font-size:15px;cursor:pointer;filter:grayscale(1);opacity:.55}
 .v button:hover{opacity:.9}
 .c[data-v="1"] .up{background:rgba(0,255,163,.12);border-color:var(--acc);filter:none;opacity:1}
 .c[data-v="-1"] .dn{background:rgba(255,80,80,.12);border-color:#ff5050;filter:none;opacity:1}
+.c[data-v="0.5"] .md{background:rgba(255,210,122,.12);border-color:#ffd27a;filter:none;opacity:1}
 .c[data-v="-1"]{opacity:.45}
 .lk{color:#ffd27a}
 #lb{position:fixed;inset:0;background:rgba(0,0,0,.94);display:none;flex-direction:column;align-items:center;
@@ -40,7 +41,7 @@ justify-content:center;z-index:9;gap:12px}
 #lb img{max-width:94vw;max-height:82vh}#lb.on{display:flex}
 #lb .bar{display:flex;gap:10px;align-items:center;color:var(--mut);font-size:13px}
 #lb .bar b{color:var(--fg);font-size:22px}
-#lb[data-v="1"] .bar .s1,#lb[data-v="-1"] .bar .s2{color:var(--acc)}
+#lb[data-v="1"] .bar .s1,#lb[data-v="0.5"] .bar .s2,#lb[data-v="-1"] .bar .s3{color:var(--acc)}
 #note{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#2b2214;color:#ffd27a;
 border:1px solid #5a4520;border-radius:8px;padding:8px 14px;font-size:12px;display:none;z-index:10}
 .hint{color:var(--mut);font-size:12px;margin-top:8px}
@@ -60,6 +61,7 @@ btns.forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.c').forEach(c=>{
     let show=!k;
     if(k==='__up') show=c.dataset.v==='1'; else if(k==='__dn') show=c.dataset.v==='-1';
+    else if(k==='__md') show=c.dataset.v==='0.5';
     else if(k==='__none') show=c.dataset.v==='0'; else if(k) show=c.dataset.t.split('|').includes(k);
     c.style.display=show?'':'none';
   });
@@ -78,11 +80,13 @@ async function vote(c,v){
 function counts(){
   const all=[...document.querySelectorAll('.c')];
   const u=all.filter(c=>c.dataset.v==='1').length, d=all.filter(c=>c.dataset.v==='-1').length;
-  document.getElementById('cnt').textContent=`👍 ${u} · 👎 ${d}`;
+  const m=all.filter(c=>c.dataset.v==='0.5').length;
+  document.getElementById('cnt').textContent=`👍 ${u} · 🤷 ${m} · 👎 ${d}`;
 }
 document.querySelectorAll('.c').forEach(c=>{
   c.querySelector('.up').onclick=()=>vote(c,1);
   c.querySelector('.dn').onclick=()=>vote(c,-1);
+  c.querySelector('.md').onclick=()=>vote(c,0.5);
   const i=c.querySelector('img');
   i.onload=()=>{const p=c.querySelector('.px'); if(p) p.textContent=i.naturalWidth+'×'+i.naturalHeight+' px (원본 해상도 그대로)';};
   i.onclick=()=>openLb(c);
@@ -100,8 +104,9 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape') lb.classList.remove('on');
   else if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
   else if(e.key==='1'||e.key==='ArrowUp'){e.preventDefault();vote(cur,1);setTimeout(()=>step(1),120);}
-  else if(e.key==='2'||e.key==='ArrowDown'){e.preventDefault();vote(cur,-1);setTimeout(()=>step(1),120);}
-  else if(e.key==='3'){showFin=!showFin;openLb(cur);}
+  else if(e.key==='2'){e.preventDefault();vote(cur,0.5);setTimeout(()=>step(1),120);}
+  else if(e.key==='3'||e.key==='ArrowDown'){e.preventDefault();vote(cur,-1);setTimeout(()=>step(1),120);}
+  else if(e.key==='f'||e.key==='F'||e.key==='ㄹ'){showFin=!showFin;openLb(cur);}
 });
 function setFin(c,st){
   const z=c.querySelector('.fz'); if(!z) return;
@@ -141,7 +146,8 @@ def write_gallery(lib: str) -> str:
             counts[tg] = counts.get(tg, 0) + 1
 
     e = html.escape
-    filt = ['<button data-k="__up">👍</button>', '<button data-k="__dn">👎</button>',
+    filt = ['<button data-k="__up">👍</button>', '<button data-k="__md">🤷 애매</button>',
+            '<button data-k="__dn">👎</button>',
             '<button data-k="__none">평가 안 한 것</button>']
     filt += [f'<button data-k="{e(k)}">{e(k)} {v}</button>'
              for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
@@ -153,6 +159,7 @@ def write_gallery(lib: str) -> str:
             when = f'<a href="{e(p["vod_url"])}" target="_blank" title="{e(p.get("vod_title") or "")}">{when}</a>'
         top = max(1, 100 - int(p.get("pct", 0) * 100))
         v = vote_of(fb, p["vod_id"], p["t"])
+        v = 1 if v >= 0.75 else (-1 if v < 0 else (0.5 if v > 0 else 0))
         fz = ""
         if p["file"] in finfo and os.path.exists(os.path.join(lib, OUT_DIR, p["file"])):
             fz = f'<a href="{e(OUT_DIR + "/" + p["file"])}" target="_blank">✂ 완성본 ✓</a>'
@@ -163,7 +170,9 @@ def write_gallery(lib: str) -> str:
             f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
-            f'<div class="v"><button class="up" title="좋아요">👍</button><button class="dn" title="별로">👎</button></div>'
+            f'<div class="v"><button class="up" title="좋아요 (1)">👍</button>'
+            f'<button class="md" title="애매 — 남겨두되 완성본은 안 만듦 (2)">🤷</button>'
+            f'<button class="dn" title="별로 (3)">👎</button></div>'
             f'<div class="fz">{fz}</div></div>')
 
     name = os.path.basename(os.path.abspath(lib))
@@ -174,11 +183,12 @@ def write_gallery(lib: str) -> str:
            f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span></h1>'
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
-           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 👎 · 3 = 완성본(누끼) 보기<br>'
-           f'👍 누른 컷은 자동으로 마이크를 지우고 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로).</div></header>'
+           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎 · F = 완성본(누끼) 보기<br>'
+           f'👍 누른 컷은 자동으로 마이크를 지우고 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
+           f'🤷 애매는 남겨두기만 하고, 취향 학습엔 "좋지도 싫지도 않음"으로 반영돼요.</div></header>'
            f'<main><div class="g">{"".join(cards)}</div></main>'
-           f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">👎 2</b>'
-           f'<span>3 완성본 · ← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
+           f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'
+           f'<span>F 완성본 · ← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
            f'<script>{_JS}</script></body></html>')
     out = os.path.join(lib, "index.html")
     with open(out, "w", encoding="utf-8") as f:

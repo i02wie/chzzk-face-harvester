@@ -54,8 +54,8 @@ def load_feedback(lib: str) -> list[dict]:
         return []
 
 
-def save_vote(lib: str, file: str, vote: int) -> dict | None:
-    """갤러리에서 누른 평가 저장. vote: 1(👍) / -1(👎) / 0(취소)."""
+def save_vote(lib: str, file: str, vote: float) -> dict | None:
+    """갤러리에서 누른 평가 저장. vote: 1(👍) / 0.5(🤷 애매) / -1(👎) / 0(취소)."""
     pick = None
     for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
         with open(pj, encoding="utf-8") as f:
@@ -70,7 +70,7 @@ def save_vote(lib: str, file: str, vote: int) -> dict | None:
     fb = [v for v in load_feedback(lib)
           if not (v["vod_id"] == pick["vod_id"] and abs(v["t"] - pick["t"]) < 2.0)]
     if vote:
-        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "vote": int(vote), "tags": pick.get("tags", []),
+        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "vote": float(vote), "tags": pick.get("tags", []),
                    "feat": pick.get("feat", {})})
     os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
     tmp = feedback_path(lib) + ".tmp"
@@ -80,11 +80,11 @@ def save_vote(lib: str, file: str, vote: int) -> dict | None:
     return {"ok": True, "n": len(fb)}
 
 
-def vote_of(feedback: list[dict], vod_id: str, t: float) -> int:
+def vote_of(feedback: list[dict], vod_id: str, t: float) -> float:
     for v in feedback:
         if v["vod_id"] == vod_id and abs(v["t"] - t) < 2.0:
-            return int(v["vote"])
-    return 0
+            return float(v["vote"])
+    return 0.0
 
 
 def all_votes(out_root: str) -> list[dict]:
@@ -98,18 +98,20 @@ def all_votes(out_root: str) -> list[dict]:
 # ── 학습 / 예측 ──────────────────────────────────────────────
 
 def train(votes: list[dict]) -> dict | None:
-    pos = sum(v["vote"] > 0 for v in votes)
+    pos = sum(v["vote"] >= 0.75 for v in votes)
     neg = sum(v["vote"] < 0 for v in votes)
+    mid = len(votes) - pos - neg
     if pos < MIN_EACH or neg < MIN_EACH:
         return None
     names = sorted({k for v in votes for k in v["feat"]})
     X = np.array([[float(v["feat"].get(k, 0.0)) for k in names] for v in votes])
-    y = np.array([1.0 if v["vote"] > 0 else 0.0 for v in votes])
+    # 👍 = 1, 🤷 애매 = 0.5 (좋지도 싫지도 않음), 👎 = 0
+    y = np.array([1.0 if v["vote"] >= 0.75 else (0.5 if v["vote"] > 0 else 0.0) for v in votes])
     mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
     Z = (X - mu) / sd
     lam = 4.0 / max(1.0, len(votes) / 20)        # 평가가 적을수록 강하게 규제
     w, b = np.zeros(Z.shape[1]), float(np.log((pos + 1) / (neg + 1)))
-    wt = np.where(y > 0, len(y) / (2 * pos), len(y) / (2 * neg))   # 👍/👎 수가 달라도 균형
+    wt = np.where(y > 0.75, len(y) / (2 * pos), np.where(y < 0.25, len(y) / (2 * neg), 1.0))  # 👍/👎 수가 달라도 균형
     for _ in range(600):
         p = 1 / (1 + np.exp(-(Z @ w + b)))
         g = (p - y) * wt
@@ -117,7 +119,7 @@ def train(votes: list[dict]) -> dict | None:
         b -= 0.1 * g.mean()
     acc = float((((Z @ w + b) > 0) == (y > 0.5)).mean())
     return {"names": names, "mu": mu.tolist(), "sd": sd.tolist(), "w": w.tolist(), "b": b,
-            "n_pos": pos, "n_neg": neg, "train_acc": acc}
+            "n_pos": pos, "n_neg": neg, "n_mid": mid, "train_acc": acc}
 
 
 def predict(model: dict, F: pd.DataFrame) -> np.ndarray:

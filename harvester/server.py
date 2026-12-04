@@ -119,10 +119,10 @@ class _Handler(SimpleHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
             root = self.directory
-            lib, file, vote = str(body["lib"]), str(body["file"]), int(body["vote"])
+            lib, file, vote = str(body["lib"]), str(body["file"]), float(body["vote"])
             # 라이브러리 폴더 바로 아래 스트리머 폴더 / 그 안의 파일 이름만 허용
             if (os.sep in lib or "/" in lib or lib.startswith(".") or "/" in file or "\\" in file
-                    or file.startswith(".") or vote not in (-1, 0, 1)
+                    or file.startswith(".") or vote not in (-1.0, 0.0, 0.5, 1.0)
                     or not os.path.isdir(os.path.join(root, lib, "_cache"))):
                 raise ValueError("잘못된 요청")
             res = taste.save_vote(os.path.join(root, lib), file, vote)
@@ -130,7 +130,7 @@ class _Handler(SimpleHTTPRequestHandler):
                 raise ValueError("사진을 찾지 못함")
             w = _SERVER.get("worker")
             if w is not None:
-                if vote > 0:
+                if vote >= 0.75:                     # 👍만 완성본 (🤷 애매는 안 만듦)
                     w.add(os.path.join(root, lib), file)
                 else:
                     w.cancel(os.path.join(root, lib), file)

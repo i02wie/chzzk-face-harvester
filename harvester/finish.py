@@ -415,6 +415,6 @@ def pending(lib: str) -> list[str]:
     picks = _picks(lib)
     out = []
     for file, p in picks.items():
-        if taste.vote_of(fb, p["vod_id"], p["t"]) > 0 and not os.path.exists(os.path.join(lib, OUT_DIR, file)):
+        if taste.vote_of(fb, p["vod_id"], p["t"]) >= 0.75 and not os.path.exists(os.path.join(lib, OUT_DIR, file)):
             out.append(file)
     return sorted(out)
