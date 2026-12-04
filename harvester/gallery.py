@@ -80,7 +80,7 @@ function apply(){
   let n=0;
   document.querySelectorAll('.c').forEach(c=>{
     const done=c.dataset.done==='1';
-    const show=chipOk(c)&&(!fin||done);
+    const show=!c.dataset.gone&&chipOk(c)&&(!fin||done);
     c.style.display=show?'':'none';
     const img=c.querySelector('img'); const want=(fin&&done)?finUrl(c):c.dataset.f;
     if(img.getAttribute('src')!==want) img.setAttribute('src',want);
@@ -121,14 +121,22 @@ function note(m){const n=document.getElementById('note');n.textContent=m;n.style
 if(!saveOK) note('평가를 저장하려면 실행.bat → 5) 갤러리 열기 로 열어주세요 (지금은 파일로 열려 있어서 저장이 안 돼요)');
 async function vote(c,v){
   if(c.dataset.v===String(v)) v=0;
-  c.dataset.v=String(v); syncLb(); counts();
+  if(v===-1&&saveOK){
+    // 👎 = 삭제: 다음 사진을 먼저 정해두고 카드 빼기
+    const cs=cards(); const nx=cs[cs.indexOf(c)+1]||cs[cs.indexOf(c)-1]||null;
+    c.dataset.v='-1'; c.style.display='none'; c.dataset.gone='1';
+    if(lb.classList.contains('on')&&cur===c){ if(nx&&nx!==c){openLb(nx);nx.scrollIntoView({block:'center'});} else lb.classList.remove('on'); }
+    counts(); apply();
+  } else { c.dataset.v=String(v); syncLb(); counts(); }
   if(!saveOK) return;
   try{const r=await fetch('/api/vote',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({lib:LIB,file:c.dataset.f,vote:v})}); if(!r.ok) throw 0;}
-  catch(e){note('저장 실패 — 프로그램 창이 켜져 있는지 확인해주세요');}
+        body:JSON.stringify({lib:LIB,file:c.dataset.f,vote:v})}); if(!r.ok) throw 0;
+      if(v===-1) c.remove();}
+  catch(e){ if(v===-1){c.style.display='';delete c.dataset.gone;c.dataset.v='0';counts();}
+            note('저장 실패 — 프로그램 창이 켜져 있는지 확인해주세요');}
 }
 function counts(){
-  const all=[...document.querySelectorAll('.c')];
+  const all=[...document.querySelectorAll('.c')].filter(c=>!c.dataset.gone);
   const u=all.filter(c=>c.dataset.v==='1').length, d=all.filter(c=>c.dataset.v==='-1').length;
   const m=all.filter(c=>c.dataset.v==='0.5').length;
   document.getElementById('cnt').textContent=`👍 ${u} · 🤷 ${m} · 👎 ${d}`;
@@ -155,7 +163,7 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
   else if(e.key==='1'||e.key==='ArrowUp'){e.preventDefault();vote(cur,1);setTimeout(()=>step(1),120);}
   else if(e.key==='2'){e.preventDefault();vote(cur,0.5);setTimeout(()=>step(1),120);}
-  else if(e.key==='3'||e.key==='ArrowDown'){e.preventDefault();vote(cur,-1);setTimeout(()=>step(1),120);}
+  else if(e.key==='3'||e.key==='ArrowDown'){e.preventDefault();vote(cur,-1);if(!saveOK)setTimeout(()=>step(1),120);}
   else if(e.key==='f'||e.key==='F'||e.key==='ㄹ'){showFin=!showFin;openLb(cur);}
 });
 function setFin(c,st){
@@ -199,7 +207,6 @@ def write_gallery(lib: str) -> str:
 
     e = html.escape
     filt = ['<button data-k="__up">👍</button>', '<button data-k="__md">🤷 애매</button>',
-            '<button data-k="__dn">👎</button>',
             '<button data-k="__none">평가 안 한 것</button>']
     filt += [f'<button data-k="{e(k)}">{e(k)} {v}</button>'
              for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
@@ -227,7 +234,7 @@ def write_gallery(lib: str) -> str:
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
             f'<div class="v"><button class="up" title="좋아요 (1)">👍</button>'
             f'<button class="md" title="애매 — 남겨두되 완성본은 안 만듦 (2)">🤷</button>'
-            f'<button class="dn" title="별로 (3)">👎</button></div>'
+            f'<button class="dn" title="별로 — 갤러리에서 지움 (3)">👎</button></div>'
             f'<div class="fz">{fz}</div></div>')
 
     name = os.path.basename(os.path.abspath(lib))
@@ -241,9 +248,9 @@ def write_gallery(lib: str) -> str:
            f'<button class="zip" id="zipbtn">⬇ 한꺼번에 받기 (zip)</button></div>'
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
-           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎 · F = 완성본(누끼) 보기<br>'
+           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎(지우기) · F = 완성본(누끼) 보기<br>'
            f'👍 누른 컷은 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
-           f'🤷 애매는 남겨두기만 하고, 취향 학습엔 "좋지도 싫지도 않음"으로 반영돼요.</div></header>'
+           f'🤷 애매는 남겨두기만 하고, 👎는 갤러리에서 바로 지워요 (원본은 그대로, 싫어하는 취향은 계속 학습).</div></header>'
            f'<main><div class="g">{"".join(cards)}</div>'
            f'<div class="empty">아직 완성본이 없어요. 전체 탭에서 마음에 드는 컷에 👍를 누르면 누끼가 만들어져요.</div></main>'
            f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'

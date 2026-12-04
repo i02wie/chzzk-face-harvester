@@ -288,6 +288,10 @@ def open_gallery(root: str, lib: str) -> None:
     import webbrowser
     from harvester import server
     from harvester.gallery import write_gallery
+    from harvester import trash
+    n = trash.purge_disliked(lib)
+    if n:
+        print(f"[정리] 👎 누른 {n}장을 갤러리에서 뺐어요 (원본은 그대로, 파일은 _cache/삭제됨 으로)")
     write_gallery(lib)
     cfg = load_cfg()
     url = server.gallery_url(root, lib, os.path.join(HERE, "models"), cfg)

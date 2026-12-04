@@ -186,6 +186,9 @@ class _Handler(SimpleHTTPRequestHandler):
                     w.add(os.path.join(root, lib), file)
                 else:
                     w.cancel(os.path.join(root, lib), file)
+            if vote < 0:                             # 👎 → 갤러리·결과 폴더에서 빼기 (평가 기록은 학습용으로 남김)
+                from . import trash
+                res["removed"] = trash.remove_file(os.path.join(root, lib), file)
             out = json.dumps(res).encode()
             self.send_response(200)
         except Exception as e:

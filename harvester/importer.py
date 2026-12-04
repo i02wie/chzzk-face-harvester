@@ -93,6 +93,25 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
     if not files:
         raise SystemExit(f"사진을 찾지 못했어요: {src}")
     vod_id = "import_" + safe_name(os.path.basename(os.path.abspath(src)), 30).replace(" ", "_")
+    from . import trash
+    gone = trash.deleted_sources(lib)
+    if gone:
+        before = len(files)
+        files = [f for f in files if os.path.normcase(os.path.abspath(f)) not in gone]
+        if before != len(files):
+            print(f"[가져오기] 👎로 지운 사진 {before - len(files)}장은 다시 가져오지 않아요")
+    # 사진 번호(t)는 예전에 가져온 번호를 그대로 써야 평가가 다른 사진으로 옮겨가지 않음
+    prev_t: dict[str, float] = {}
+    pj = os.path.join(lib, "_cache", vod_id, "picks.json")
+    if os.path.exists(pj):
+        with open(pj, encoding="utf-8") as fh:
+            for p in json.load(fh):
+                if p.get("source"):
+                    prev_t[os.path.normcase(os.path.abspath(p["source"]))] = float(p["t"])
+    for d in trash.load_deleted(lib):
+        if d.get("source") and d.get("vod_id") == vod_id:
+            prev_t[os.path.normcase(os.path.abspath(d["source"]))] = float(d["t"])
+    next_t = max(prev_t.values(), default=-1.0) + 1.0
     print(f"[가져오기] {len(files)}장 — 1) 얼굴 찾기")
 
     an = Analyzer(models, video_mode=False)
@@ -178,7 +197,11 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
         aw = int(a["width"])
         small = cv2.resize(cam, (min(aw, w), int(h * min(aw, w) / w)), interpolation=cv2.INTER_AREA) if w > aw else cam
         r = an.process(small)
-        r.update(t=float(len(rows)), seg=0, rx=x, ry=y, rw=w, rh=h, motion=np.nan)
+        key = os.path.normcase(os.path.abspath(f))
+        if key not in prev_t:
+            prev_t[key] = next_t
+            next_t += 1.0
+        r.update(t=prev_t[key], seg=0, rx=x, ry=y, rw=w, rh=h, motion=np.nan)
         rows.append(r)
         face_n = [round((box[0] - x) / w, 4), round((box[1] - y) / h, 4),
                   round((box[2] - x) / w, 4), round((box[3] - y) / h, 4)]
@@ -230,7 +253,7 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
                       "exag": float(exa.iat[k]), "pct": float(pct[k]),
                       "like": None if np.isnan(like[k]) else round(float(like[k]), 3),
                       "feat": {c: round(float(F.iat[k, j]), 4) for j, c in enumerate(F.columns)},
-                      "t": float(k), "time": stem, "file": fname, "full_file": None,
+                      "t": float(df["t"].iat[k]), "time": stem, "file": fname, "full_file": None,
                       "vod_id": vod_id, "vod_title": os.path.basename(os.path.abspath(src)), "vod_url": None,
                       "roi": m["crop"], "face": m["face"], "source": m["src"], "crop_kind": m["kind"]})
     with open(old, "w", encoding="utf-8") as fh:
