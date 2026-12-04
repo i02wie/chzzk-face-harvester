@@ -249,6 +249,21 @@ def cmd_finish(a):
     print(f"[완료] → {os.path.join(lib, finish.OUT_DIR)}")
 
 
+def cmd_import(a):
+    from harvester import importer, sources
+    from harvester.gallery import write_gallery
+    cfg = load_cfg(a.config)
+    models = sources.ensure_models(os.path.join(HERE, "models"))
+    src = a.folder.strip().strip('"')
+    if not os.path.isdir(src):
+        raise SystemExit(f"폴더를 찾을 수 없어요: {src}")
+    name = a.name or os.path.basename(os.path.abspath(src))
+    lib = os.path.join(a.out, sources.safe_name(name, 40))
+    importer.import_folder(src, lib, cfg, models)
+    write_gallery(lib)
+    return [lib]
+
+
 def cmd_update(a):
     from harvester import updater
     updater.update(HERE, quiet=False)
@@ -311,6 +326,7 @@ def menu(parser) -> None:
         print(" 5) 갤러리 열기  (👍/👎 평가 → 취향 학습)")
         print(" 6) 결과 폴더 열기")
         print(" 7) 👍 컷 완성본 한꺼번에 만들기  (배경 누끼)")
+        print(" 8) 모아둔 사진 가져오기  (캠 영역만 잘라서 갤러리에 → 평가)")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -367,6 +383,20 @@ def menu(parser) -> None:
                     a = parser.parse_args(["finish", lib])
                     a.func(a)
                     open_path(os.path.join(lib, "_완성"))
+            elif c == "8":
+                src = input("가져올 폴더 경로 (폴더를 이 창에 끌어다 놓아도 돼요): ").strip().strip('"')
+                if not src:
+                    continue
+                libs = _libraries(root)
+                print("어느 스트리머 갤러리에 넣을까요?")
+                for i, d in enumerate(libs, 1):
+                    print(f"  {i}) {os.path.basename(d)}")
+                default = os.path.basename(os.path.abspath(src))
+                pick = input(f"번호 (그냥 엔터 = 새로 '{default}'): ").strip()
+                name = os.path.basename(libs[int(pick) - 1]) if pick.isdigit() and 0 < int(pick) <= len(libs) else default
+                a = parser.parse_args(["import", src, "--name", name, "--out", root])
+                for lib in a.func(a) or []:
+                    open_gallery(root, lib)
             elif c == "0":
                 return
         except SystemExit as e:
@@ -427,6 +457,13 @@ def build_parser():
     fz.add_argument("library")
     fz.add_argument("--all", action="store_true", help="👍 상관없이 전부")
     fz.set_defaults(func=cmd_finish)
+
+    im = sub.add_parser("import", help="모아둔 사진 가져오기 (캠 영역만 잘라서 갤러리에)")
+    im.add_argument("folder")
+    im.add_argument("--name", help="넣을 스트리머 폴더 이름 (기본: 가져올 폴더 이름)")
+    im.add_argument("--out", default=os.path.join(HERE, "library"))
+    im.add_argument("--config")
+    im.set_defaults(func=cmd_import)
 
     u = sub.add_parser("update", help="새 버전 받기")
     u.set_defaults(func=cmd_update)

@@ -23,7 +23,8 @@ main{padding:18px 20px 60px}
 .c .im{background:#000;display:flex;align-items:center;justify-content:center;aspect-ratio:4/3}
 .c img{display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}
 .m{padding:7px 9px 2px;font-size:12px;color:var(--mut);display:flex;justify-content:space-between;gap:6px}
-.m b{color:var(--acc);font-weight:600}.m a{color:var(--mut)}
+.m b{color:var(--acc);font-weight:600;white-space:nowrap}.m a{color:var(--mut)}
+.m span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tg{padding:4px 9px 9px;display:flex;gap:4px;flex-wrap:wrap}
 .tg i{font-style:normal;font-size:11px;border:1px solid var(--line);border-radius:4px;padding:0 5px;color:var(--fg)}
 .px{padding:0 9px 8px;font-size:11px;color:var(--mut)}
@@ -154,7 +155,7 @@ def write_gallery(lib: str) -> str:
     cards = []
     for p in picks:
         tags = p.get("tags") or [p["category"]]
-        when = e(p["time"])
+        when = f'<span title="{e(p["time"])}">{e(p["time"])}</span>' if p.get("axis") == "가져옴" else e(p["time"])
         if p.get("vod_url"):
             when = f'<a href="{e(p["vod_url"])}" target="_blank" title="{e(p.get("vod_title") or "")}">{when}</a>'
         top = max(1, 100 - int(p.get("pct", 0) * 100))
