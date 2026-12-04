@@ -389,6 +389,12 @@ def refine(seg: dict, pick: dict, row, base_row: pd.Series,
     blink_pen = np.zeros(len(var))
     if not (set(pick.get("tags", [pick["category"]])) & eye_tags) and "blink" in var:
         blink_pen = ((var["blink"].fillna(0).to_numpy() - 0.35) / 0.35).clip(0, 1)
+    if pick["axis"] == "일상":
+        # 평범한 컷: 크게 터진 프레임이 아니라 선명하고 눈 뜬, 원래 시각에 가까운 프레임
+        dt = np.array([abs(t - pick["t"]) for t, _ in burst])
+        total = sc + 0.6 * sh_n - 1.2 * blink_pen - 0.3 * dt
+        k = int(np.argmax(total))
+        return burst[k][0], burst[k][1], feats[k], roi
     good = sc >= 0.5 * pick["score"]
     if not good.any():
         k = int(np.argmin([abs(t - pick["t"]) + 2 * bp for (t, _), bp in zip(burst, blink_pen)]))

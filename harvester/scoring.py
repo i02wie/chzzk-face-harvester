@@ -168,6 +168,67 @@ def audio_z(db: pd.Series, fps: float, window_min: float = 5) -> pd.Series:
     return ((db - med) / mad).fillna(0)
 
 
+def _kmeans(X: np.ndarray, k: int, iters: int = 25, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """간단한 k-means (k-means++ 시작). 반환: (묶음 번호, 묶음 중심)."""
+    rng = np.random.default_rng(seed)
+    n = len(X)
+    c = [X[rng.integers(n)]]
+    d2 = ((X - c[0]) ** 2).sum(1)
+    for _ in range(1, k):
+        p = d2 / d2.sum() if d2.sum() > 0 else None
+        c.append(X[rng.choice(n, p=p)])
+        d2 = np.minimum(d2, ((X - c[-1]) ** 2).sum(1))
+    C = np.array(c)
+    lab = np.zeros(n, int)
+    for _ in range(iters):
+        dist = ((X[:, None, :] - C[None, :, :]) ** 2).sum(2)
+        lab = dist.argmin(1)
+        newC = np.array([X[lab == j].mean(0) if (lab == j).any() else C[j] for j in range(k)])
+        if np.allclose(newC, C):
+            break
+        C = newC
+    return lab, C
+
+
+def everyday_moments(df: pd.DataFrame, var: pd.DataFrame, comps: pd.DataFrame, t: np.ndarray,
+                     face_mask: np.ndarray, skip: np.ndarray, picks: list[dict], n: int, gap: float) -> list[int]:
+    """평범한 일상 표정 n장: 눈 뜨고, 정면 가깝고, 몸 안 흔들리는 순간 중 '생김새가 서로 다른' 것들."""
+    blink = var["blink"].fillna(1).to_numpy() if "blink" in var else np.zeros(len(df))
+    yaw = df["yaw"].abs().fillna(0).to_numpy() if "yaw" in df else np.zeros(len(df))
+    body = (comps["motion"] + comps["head"] + comps["audio"]).to_numpy()
+    ok = face_mask & ~skip & (blink < 0.30) & (yaw < 25) & (body < np.quantile(body[face_mask], 0.6) if face_mask.any() else True)
+    taken = np.array([p["t"] for p in picks]) if picks else np.zeros(0)
+    if taken.size:
+        ok &= np.min(np.abs(t[:, None] - taken[None, :]), axis=1) >= gap
+    idx = np.flatnonzero(ok)
+    if len(idx) < n:
+        return []
+    if len(idx) > 20000:                                   # 너무 많으면 고르게 줄여서
+        idx = idx[np.linspace(0, len(idx) - 1, 20000).astype(int)]
+    cols = [c for c in df.columns if c.startswith("bs_") and not c.startswith(("bs_eyeBlink", "bs__neutral"))]
+    X = df.iloc[idx][cols].fillna(0).to_numpy(float)
+    X = (X - X.mean(0)) / (X.std(0) + 1e-3)
+    lab, C = _kmeans(X, n)
+    fa = ((df["fx1"] - df["fx0"]) * (df["fy1"] - df["fy0"])).fillna(0).to_numpy()
+    fa = fa / (np.quantile(fa[face_mask], 0.9) + 1e-9) if face_mask.any() else fa
+    chosen: list[int] = []
+    sizes = np.bincount(lab, minlength=n)
+    for j in np.argsort(-sizes):                           # 자주 나오는 얼굴부터
+        mem = np.flatnonzero(lab == j)
+        if not len(mem):
+            continue
+        dist = np.sqrt(((X[mem] - C[j]) ** 2).sum(1))
+        g = idx[mem]
+        # 묶음을 잘 대표하고(가운데), 얼굴 크고, 차분한 순간
+        q = -dist / (dist.std() + 1e-6) + 0.8 * np.clip(fa[g], 0, 1.2) - 0.5 * body[g] - 1.5 * blink[g]
+        for m in np.argsort(-q):
+            k = int(g[m])
+            if all(abs(t[k] - t[c]) >= gap for c in chosen):
+                chosen.append(k)
+                break
+    return chosen
+
+
 def pick_moments(t: np.ndarray, score: np.ndarray, rank: np.ndarray, thr: float,
                  min_run: int, min_gap: float, max_n: int) -> list[int]:
     """score>=thr 구간마다 rank가 가장 높은 지점을 뽑고, 시간 간격 두고 상위 max_n개."""
@@ -282,6 +343,12 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
             cnt += 1
             if cnt >= n_big:
                 break
+
+    # 일상: 평소의 평범한 얼굴도 다양하게 (방송 전체에서, 서로 다르게 생긴 얼굴끼리 묶어 묶음마다 1장)
+    n_day = int(sel.get("everyday", 0))
+    if n_day > 0:
+        for k in everyday_moments(df, var, comps, t, face_mask, skip, picks, n_day, float(sel["min_gap_sec"])):
+            add("일상", "일상", k, 1.0)
 
     # 같은 시점에 표정+손동작이 겹치면 태그로 서로 표시
     for p in picks:
