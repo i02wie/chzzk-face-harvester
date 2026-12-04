@@ -52,8 +52,12 @@ def ready(c: dict | None = None) -> bool:
     return bool(c.get("site_id") and c.get("token") and c.get("code"))
 
 
+ALIAS = "share"   # 미리보기(draft) 배포 주소 앞부분: share--사이트이름.netlify.app
+
+
 def share_url(c: dict) -> str:
-    host = c.get("url") or f"https://{c.get('name', 'site')}.netlify.app"
+    # 무료 플랜은 '실제 배포(production)' 1번에 15크레딧(월 300) → 대신 0크레딧인 미리보기 배포를 고정 주소로 씀
+    host = c.get("share_url") or f"https://{c.get('alias', ALIAS)}--{c.get('name', 'site')}.netlify.app"
     return f"{host.rstrip('/')}/#{urllib.parse.quote(c['code'])}"
 
 
@@ -198,7 +202,8 @@ def _req(method: str, url: str, token: str, body: bytes | None = None, ctype: st
 def deploy(c: dict, files: dict[str, str | bytes], verbose: bool = True) -> dict:
     digests = {path: _sha1(v) for path, v in files.items()}
     d = _req("POST", f"{API}/sites/{c['site_id']}/deploys", c["token"],
-             json.dumps({"files": digests, "async": False}).encode())
+             json.dumps({"files": digests, "async": False, "draft": True,
+                         "branch": c.get("alias", ALIAS)}).encode())
     did, need = d["id"], set(d.get("required") or [])
     todo, done_sha = [], set()
     for path, sha in digests.items():
@@ -252,9 +257,9 @@ def sync(root: str, verbose: bool = True) -> int | None:
 # ── 자동으로 올리기 (프로그램이 켜져 있는 동안) ─────────────
 
 class AutoSync(threading.Thread):
-    """완성본 폴더·설정이 바뀌면 30초 안에 자동으로 올림."""
+    """완성본 폴더·설정이 바뀌면 30초~1분 안에 자동으로 올림."""
 
-    def __init__(self, root: str, every: float = 15.0):
+    def __init__(self, root: str, every: float = 30.0):
         super().__init__(daemon=True)
         self.root, self.every = os.path.abspath(root), every
         self.last_sig = None
