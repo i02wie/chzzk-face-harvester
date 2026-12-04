@@ -22,7 +22,7 @@ def ensure_models(model_dir: str) -> dict[str, str]:
     for name, url in MODEL_URLS.items():
         p = os.path.join(model_dir, name)
         if not os.path.exists(p) or os.path.getsize(p) < 1000:
-            print(f"[모델] {name} 다운로드 중…")
+            print(f"[모델] {name} 받는 중… (처음 한 번)")
             tmp = p + ".part"
             urllib.request.urlretrieve(url, tmp)
             os.replace(tmp, p)
@@ -36,6 +36,50 @@ def safe_name(s: str, limit: int = 60) -> str:
     s = re.sub(r"[^\w\s.\-]", "", s, flags=re.UNICODE).strip()
     s = re.sub(r"\s+", " ", s)
     return (s or "untitled")[:limit].rstrip(" .")
+
+
+class DownloadWatcher:
+    """다운로드 폴더 용량이 늘어나는 걸 1초마다 보여줌 (yt-dlp/ffmpeg가 조용히 받는 동안에도 진행 확인용)."""
+
+    def __init__(self, folder: str, label: str):
+        import threading
+        import time
+        self.folder, self.label = folder, label
+        self.t0 = time.time()
+        self.base = self._size()
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, daemon=True)
+
+    def _size(self) -> int:
+        total = 0
+        for fn in os.listdir(self.folder):
+            try:
+                total += os.path.getsize(os.path.join(self.folder, fn))
+            except OSError:
+                pass
+        return total
+
+    def _run(self):
+        import sys
+        import time
+        last = self.base
+        while not self._stop.wait(1.0):
+            now = self._size()
+            mb = max(0, now - self.base) / 1e6
+            speed = max(0, now - last) / 1e6
+            last = now
+            el = int(time.time() - self.t0)
+            sys.stdout.write(f"\r   {self.label}  {mb:8.1f} MB 받음  {speed:5.1f} MB/s  경과 {el // 60:02d}:{el % 60:02d}   ")
+            sys.stdout.flush()
+
+    def __enter__(self):
+        self._th.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._th.join(timeout=2)
+        print()
 
 
 def pick_test_ranges(duration: float, n: int, seg_sec: float) -> list[tuple[float, float]]:
@@ -74,7 +118,7 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
     opts = {
         "quiet": True,
         "no_warnings": True,
-        "noprogress": False,
+        "noprogress": True,          # 진행 표시는 DownloadWatcher가 담당
         "format": f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b",
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(dl_dir, "%(id)s.%(ext)s"),
@@ -84,6 +128,7 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
 
+    print("[정보] VOD 정보 가져오는 중…")
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(source, download=False)
     vid = str(info.get("id"))
@@ -105,11 +150,11 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
         sec_opts = dict(opts,
                         outtmpl=os.path.join(dl_dir, "%(id)s_%(section_start)d-%(section_end)d.%(ext)s"),
                         download_ranges=download_range_func(None, rs),
-                        force_keyframes_at_cuts=True)   # 시각이 정확히 맞도록 컷 지점 재인코딩
+                        force_keyframes_at_cuts=False)  # 재인코딩 없이 그대로 잘라 받기 (빠름, 시각 ±1~2초)
         print(f"[다운로드] {meta['title']}  — {len(rs)}개 구간만: "
               + ", ".join(f"{_hms(s)}~{_hms(e)}" for s, e in rs))
         try:
-            with yt_dlp.YoutubeDL(sec_opts) as ydl:
+            with DownloadWatcher(dl_dir, "구간 다운로드 중"), yt_dlp.YoutubeDL(sec_opts) as ydl:
                 res = ydl.process_ie_result(info, download=True)
             segments = []
             for d in res.get("requested_downloads") or []:
@@ -126,8 +171,10 @@ def fetch(source: str, cache_root: str, cookies_browser: str | None = None,
 
     if segments is None:
         if not os.path.exists(full_mp4):
-            print(f"[다운로드] {meta['title']}  (전체)")
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            dur = info.get("duration")
+            print(f"[다운로드] {meta['title']}  (전체"
+                  + (f", 방송 {_hms(dur)} 분량 — 1080p 기준 대략 시간당 1~2GB" if dur else "") + ")")
+            with DownloadWatcher(dl_dir, "다운로드 중"), yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.process_ie_result(info, download=True)
             fp = (res.get("requested_downloads") or [{}])[0].get("filepath")
             if fp and os.path.abspath(fp) != os.path.abspath(full_mp4) and os.path.exists(fp):

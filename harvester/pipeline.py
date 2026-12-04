@@ -68,7 +68,8 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
     preview: list = []
     last_roi, last_print = None, None
     total = int(sum(g["end"] - g["start"] for g in segments) * fps)
-    bar = tqdm(total=total, unit="f", desc="분석", dynamic_ncols=True)
+    print(f"[분석] 프레임 {total:,}장 (초당 {fps:g}장) — 막대 오른쪽에 남은 시간이 나와요")
+    bar = tqdm(total=total, unit="장", desc="분석", dynamic_ncols=True)
     try:
         for si, g in enumerate(segments):
             path, off, info = g["file"], float(g["offset"]), infos[g["file"]]
@@ -77,6 +78,7 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
             while c0 < seg_end:
                 c1 = min(seg_end, c0 + chunk)
                 if roi_opt == "auto":
+                    bar.set_postfix_str(f"캠 위치 찾는 중 ({sources_hms(off + c0)})")
                     scale = 1280 / info.width if info.width > 1280 else 1.0
                     samples = []
                     for ts in np.linspace(c0, c1, int(a["roi_samples"]) + 2)[1:-1]:
@@ -100,6 +102,7 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                     roi = roi_opt
                 rois.append({"start": off + c0, "end": off + c1, "roi": roi})
                 rx, ry, rw, rh = roi if roi else (0, 0, info.width, info.height)
+                bar.set_postfix_str(f"{sources_hms(off + c0)}~{sources_hms(off + c1)} 표정 분석")
                 prev = None
                 for t, frame in video.iter_frames(path, fps, c0, c1, roi, int(a["width"]), info):
                     r = vid_an.process(frame, int((off + t) * 1000))
@@ -114,6 +117,7 @@ def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto")
                 c0 = c1
             # 오디오 (이 구간만)
             if len(rows) > seg_rows_from:
+                bar.set_postfix_str("소리 크기 분석 중")
                 at, adb = video.audio_loudness(path, start=float(g["start"]), end=seg_end)
                 ts_local = np.array([r["t"] - off for r in rows[seg_rows_from:]])
                 vals = np.interp(ts_local, at, adb) if len(at) else np.full(len(ts_local), np.nan)
@@ -258,7 +262,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
     saved = []
     vid = vmeta["id"]
     try:
-        for p in tqdm(sorted(picks, key=lambda x: x["t"]), desc="저장", dynamic_ncols=True):
+        for p in tqdm(sorted(picks, key=lambda x: x["t"]), desc="저장", unit="장", dynamic_ncols=True):
             row = df.iloc[p["idx"]]
             seg = meta["segments"][int(row.get("seg", 0)) if "seg" in row else 0]
             res = refine(seg, p, row, base.iloc[p["idx"]], cfg, an)

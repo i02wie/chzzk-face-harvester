@@ -41,9 +41,10 @@ def bootstrap(skip_update: bool) -> None:
         h = hashlib.md5(f.read() + sys.version.encode()).hexdigest()
     done = open(stamp).read().strip() if os.path.exists(stamp) else ""
     if done != h:
-        print("[준비] 필요한 프로그램 설치 중… (처음 한 번 / 업데이트 후에만, 몇 분 걸릴 수 있어요)")
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
-                            "-r", req])
+        print("[준비] 필요한 프로그램 설치 중… (처음 한 번 / 업데이트 후에만)")
+        print("       mediapipe·opencv 등 수백 MB라 인터넷 속도에 따라 몇 분 걸려요. 아래에 진행 막대가 나와요.\n")
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                            "--progress-bar", "on", "-r", req])
         if r.returncode != 0:
             raise SystemExit("패키지 설치에 실패했어요. 위 메시지를 Claude에게 보여주세요.")
         with open(stamp, "w") as f:
@@ -242,7 +243,8 @@ def menu(parser) -> None:
                 if wf:
                     a = parser.parse_args(["clean", lib, "--workflow", wf])
                 else:
-                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rembg[cpu]"])
+                    print("[준비] 배경 제거 도구 설치 확인 중…")
+                    subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "rembg[cpu]"])
                     a = parser.parse_args(["clean", lib, "--backend", "rembg"])
                 a.func(a)
                 open_path(os.path.join(lib, "_정리본"))

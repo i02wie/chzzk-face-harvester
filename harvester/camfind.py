@@ -26,6 +26,7 @@ class FaceFinder:
         p = os.path.join(model_dir, "face_detection_yunet_2023mar.onnx")
         try:
             if not os.path.exists(p) or os.path.getsize(p) < 10000:
+                print("[모델] 캠 찾기용 얼굴 검출 모델 받는 중… (처음 한 번)")
                 urllib.request.urlretrieve(YUNET_URL, p + ".part")
                 os.replace(p + ".part", p)
             self.yunet = cv2.FaceDetectorYN.create(p, "", (320, 320), 0.6, 0.3, 50)
