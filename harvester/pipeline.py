@@ -185,7 +185,7 @@ def analysis_workers(cfg: dict) -> int:
     w = cfg["analysis"].get("workers", "auto")
     if str(w).lower() == "auto":
         n = os.cpu_count() or 2
-        return 4 if n >= 12 else 3 if n >= 8 else 2 if n >= 4 else 1
+        return 3 if n >= 16 else 2 if n >= 6 else 1          # 컴퓨터를 너무 몰아붙이지 않게 넉넉히
     return max(1, int(w))
 
 
@@ -209,6 +209,8 @@ def _split(segments: list[dict], n: int, min_part: float = 600.0) -> list[list[t
 
 def _analyze_part(args):
     part, cfg, models, roi_opt, q = args
+    from . import system
+    system.lower_priority()                         # 분석은 낮은 우선순위 → 화면·다른 작업이 먼저
     video.require_ffmpeg()                          # 새 프로세스라 ffmpeg 설정을 다시 잡음
     df, meta = analyze_video([g for _, g in part], cfg, models, roi_opt,
                              progress=lambda n: q.put(n), seg_ids=[si for si, _ in part])

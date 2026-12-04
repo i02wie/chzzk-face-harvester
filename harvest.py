@@ -157,6 +157,16 @@ def report_speed(out_root: str, dl_sec: float | None, run: dict) -> None:
 
 
 def cmd_run(a):
+    """수집: 작업하는 동안 절전 막기 + 낮은 우선순위 (컴퓨터가 버벅이거나 멈추지 않게)."""
+    from harvester import system
+    system.lower_priority()
+    with system.keep_awake() as awake:
+        if awake:
+            print("[안내] 작업이 끝날 때까지 컴퓨터가 절전 모드로 들어가지 않게 해둘게요 (화면은 꺼져도 괜찮아요)")
+        return _cmd_run(a)
+
+
+def _cmd_run(a):
     from harvester import pipeline, sources, video
     video.require_ffmpeg()
     cfg = load_cfg(a.config)
@@ -225,6 +235,12 @@ def cmd_clean(a):
 
 
 def cmd_finish(a):
+    from harvester import system
+    with system.keep_awake():
+        return _cmd_finish(a)
+
+
+def _cmd_finish(a):
     from harvester import finish
     lib = a.library
     cfg = load_cfg()
