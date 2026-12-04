@@ -113,7 +113,7 @@ function setFin(c,st){
   if(!st){ z.innerHTML=''; c.dataset.done='0'; return; }
   if(st.st==='완성'){
     c.dataset.done='1';
-    z.innerHTML=`<a href="_완성/${encodeURIComponent(c.dataset.f)}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':'(누끼)'}</a>`
+    z.innerHTML=`<a href="_완성/${encodeURIComponent(c.dataset.f)}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':''}</a>`
       +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
   } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }
   else { c.dataset.done='0'; z.textContent='✂ 완성본 '+(st.st==='대기'?'대기 중…':'만드는 중…'); }
@@ -184,7 +184,7 @@ def write_gallery(lib: str) -> str:
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
            f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎 · F = 완성본(누끼) 보기<br>'
-           f'👍 누른 컷은 자동으로 마이크를 지우고 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
+           f'👍 누른 컷은 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
            f'🤷 애매는 남겨두기만 하고, 취향 학습엔 "좋지도 싫지도 않음"으로 반영돼요.</div></header>'
            f'<main><div class="g">{"".join(cards)}</div></main>'
            f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'

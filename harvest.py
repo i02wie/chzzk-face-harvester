@@ -225,12 +225,14 @@ def cmd_clean(a):
 def cmd_finish(a):
     from harvester import finish
     lib = a.library
-    files = finish.pending(lib) if not a.all else sorted(finish._picks(lib))
+    cfg = load_cfg()
+    files = finish.pending(lib, cfg) if not a.all else sorted(finish._picks(lib))
     if not files:
         print("만들 사진이 없어요. 갤러리에서 👍를 눌러주세요.")
         return
-    print(f"[완성본] {len(files)}장: 마이크 지우기 + 배경 누끼 (원본 픽셀은 마이크 자리 말고 그대로)")
-    fin = finish.Finisher(os.path.join(HERE, "models"), load_cfg())
+    print(f"[완성본] {len(files)}장: " + ("마이크 지우기 + 배경 누끼" if finish.wants_mic(cfg) else "배경 누끼")
+          + " (원본 픽셀 그대로)")
+    fin = finish.Finisher(os.path.join(HERE, "models"), cfg)
     picks = finish._picks(lib)
     from tqdm import tqdm
     warns = []
@@ -276,10 +278,10 @@ def open_gallery(root: str, lib: str) -> None:
     url = server.gallery_url(root, lib, os.path.join(HERE, "models"), cfg)
     print(f"[갤러리] {url}\n   👍/👎 누르는 동안 이 검은 창은 켜 두세요.")
     if (cfg.get("finish") or {}).get("auto", True):
-        print("   👍 누른 컷은 이 창에서 자동으로 마이크 지우기 + 누끼가 진행돼요 (_완성 폴더).")
+        print("   👍 누른 컷은 이 창에서 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요.")
         n = server.queue_pending(lib)
         if n:
-            print(f"   예전에 👍 누른 {n}장도 이어서 만들게요.")
+            print(f"   👍 컷 {n}장도 이어서 (다시) 만들게요.")
     webbrowser.open(url)
 
 
@@ -308,7 +310,7 @@ def menu(parser) -> None:
         print(" 4) 배경 지우기  (rembg / ComfyUI)")
         print(" 5) 갤러리 열기  (👍/👎 평가 → 취향 학습)")
         print(" 6) 결과 폴더 열기")
-        print(" 7) 👍 컷 완성본 한꺼번에 만들기  (마이크 지우기 + 누끼)")
+        print(" 7) 👍 컷 완성본 한꺼번에 만들기  (배경 누끼)")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -421,7 +423,7 @@ def build_parser():
     c.add_argument("--overwrite", action="store_true")
     c.set_defaults(func=cmd_clean)
 
-    fz = sub.add_parser("finish", help="👍 컷 완성본 만들기 (마이크 지우기 + 누끼)")
+    fz = sub.add_parser("finish", help="👍 컷 완성본 만들기 (배경 누끼)")
     fz.add_argument("library")
     fz.add_argument("--all", action="store_true", help="👍 상관없이 전부")
     fz.set_defaults(func=cmd_finish)

@@ -60,7 +60,10 @@ def ensure_rembg() -> None:
             raise RuntimeError("누끼 도구 설치 실패 — 위 메시지를 Claude에게 보여주세요")
 
 
-def ensure_deps() -> None:
+def ensure_deps(need_mic: bool = True) -> None:
+    if not need_mic:                    # 누끼만이면 rembg만 있으면 됨
+        ensure_rembg()
+        return
     missing = []
     for mod, pkg in (("torch", "torch"), ("ultralytics", "ultralytics")):
         try:
@@ -118,10 +121,19 @@ def ensure_models(model_dir: str) -> dict[str, str]:
 
 # ── 모델 ─────────────────────────────────────────────────────
 
+def wants_mic(cfg: dict | None) -> bool:
+    f = (cfg or {}).get("finish", {})
+    return bool(f.get("remove_mic", False) or f.get("remove_earphones", False))
+
+
 class Finisher:
     def __init__(self, model_dir: str, cfg: dict | None = None):
-        ensure_deps()
         self.cfg = (cfg or {}).get("finish", {})
+        self.need_mic = wants_mic(cfg)
+        ensure_deps(self.need_mic)
+        self._rembg = None
+        if not self.need_mic:            # 기본: 배경 누끼만 (마이크용 AI 모델은 안 받음)
+            return
         self.paths = ensure_models(model_dir)
         import torch
         from ultralytics import SAM, YOLOE
@@ -133,7 +145,6 @@ class Finisher:
         self.yolo.set_classes(self.names, d["pe"])
         self.sam = SAM(self.paths["mobile_sam.pt"])
         self.lama = torch.jit.load(self.paths["big-lama.pt"], map_location="cpu").eval()
-        self._rembg = None
 
     # 물체 후보 (마이크 / 이어폰)
     def candidates(self, rgb: np.ndarray, group: str = "mic", conf: float = 0.03) -> list[tuple]:
@@ -355,16 +366,17 @@ def finish_one(fin: Finisher, lib: str, file: str, all_picks: dict[str, dict] | 
         raise RuntimeError("사진을 읽지 못함")
     H, W = rgb.shape[:2]
     boxes = []
-    if fin.cfg.get("remove_mic", True):
+    if fin.need_mic and fin.cfg.get("remove_mic", False):
         bn = mic_box_for(fin, lib, pick, all_picks, "mic")
         if bn:
             boxes.append([bn[0] * W, bn[1] * H, bn[2] * W, bn[3] * H])
     ear = []
-    if fin.cfg.get("remove_earphones", False):
+    if fin.need_mic and fin.cfg.get("remove_earphones", False):
         en = mic_box_for(fin, lib, pick, all_picks, "earphone")
         if en:
             ear.append([en[0] * W, en[1] * H, en[2] * W, en[3] * H])
     rgba, rep = fin.finish(rgb, boxes[0] if boxes else None, ear)
+    rep["mic_on"] = fin.need_mic
     face = pick.get("face")
     if rep["mic"] and face and boxes:
         fx0, fy0, fx1, fy1 = face[0] * W, face[1] * H, face[2] * W, face[3] * H
@@ -408,13 +420,20 @@ def remove_output(lib: str, file: str) -> None:
     save_info(lib, file, None)
 
 
-def pending(lib: str) -> list[str]:
-    """👍 받았는데 아직 완성본이 없는 사진들."""
+def pending(lib: str, cfg: dict | None = None) -> list[str]:
+    """👍 받았는데 아직 완성본이 없는 사진들 + 지금 설정과 다르게 만들어진 완성본(예: 마이크 지우기 끈 뒤)."""
     from . import taste
     fb = taste.load_feedback(lib)
     picks = _picks(lib)
+    info = load_info(lib)
+    mic_now = wants_mic(cfg)
     out = []
     for file, p in picks.items():
-        if taste.vote_of(fb, p["vod_id"], p["t"]) >= 0.75 and not os.path.exists(os.path.join(lib, OUT_DIR, file)):
+        if taste.vote_of(fb, p["vod_id"], p["t"]) < 0.75:
+            continue
+        exists = os.path.exists(os.path.join(lib, OUT_DIR, file))
+        rep = info.get(file, {})
+        made_with_mic = bool(rep.get("mic_on", rep.get("mic", False)))
+        if not exists or (cfg is not None and made_with_mic != mic_now):
             out.append(file)
     return sorted(out)
