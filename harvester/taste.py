@@ -67,10 +67,10 @@ def save_vote(lib: str, file: str, vote: float) -> dict | None:
             break
     if pick is None:
         return None
-    fb = [v for v in load_feedback(lib)
-          if not (v["vod_id"] == pick["vod_id"] and abs(v["t"] - pick["t"]) < 2.0)]
+    fb = [v for v in load_feedback(lib) if not _same(v, pick["vod_id"], pick["t"])]
     if vote:
-        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "vote": float(vote), "tags": pick.get("tags", []),
+        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "file": file, "vote": float(vote),
+                   "tags": pick.get("tags", []),
                    "feat": pick.get("feat", {})})
     os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
     tmp = feedback_path(lib) + ".tmp"
@@ -80,11 +80,23 @@ def save_vote(lib: str, file: str, vote: float) -> dict | None:
     return {"ok": True, "n": len(fb)}
 
 
+def _tol(vod_id: str) -> float:
+    """같은 순간으로 볼 시간 차이.
+    방송 컷: 다시 고르기를 하면 베스트 프레임이 조금 달라질 수 있어서 ±2초.
+    가져온 사진: t가 사진 번호라서 정확히 같아야 함 (옆 사진과 섞이지 않게)."""
+    return 0.01 if str(vod_id).startswith("import") else 2.0
+
+
+def _same(v: dict, vod_id: str, t: float) -> bool:
+    return v["vod_id"] == vod_id and abs(v["t"] - t) < _tol(vod_id)
+
+
 def vote_of(feedback: list[dict], vod_id: str, t: float) -> float:
+    best = None
     for v in feedback:
-        if v["vod_id"] == vod_id and abs(v["t"] - t) < 2.0:
-            return float(v["vote"])
-    return 0.0
+        if _same(v, vod_id, t) and (best is None or abs(v["t"] - t) < abs(best["t"] - t)):
+            best = v
+    return float(best["vote"]) if best else 0.0
 
 
 def all_votes(out_root: str) -> list[dict]:
