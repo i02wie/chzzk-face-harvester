@@ -311,12 +311,13 @@ def _cam_crop(frame: np.ndarray, roi, box, cfg) -> tuple[np.ndarray, list[int]]:
 
 
 def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
-           lib_dir: str) -> list[dict]:
+           lib_dir: str, keep_t: list[float] | None = None) -> list[dict]:
+    """keep_t: 이미 👍/🤷 받아서 그대로 두는 컷의 시각 — 그 근처는 다시 뽑지 않음."""
     from . import taste
     out_root = os.path.dirname(os.path.abspath(lib_dir))
     model = taste.train(taste.all_votes(out_root))
     fb = taste.load_feedback(lib_dir)
-    disliked = [v["t"] for v in fb if v["vote"] < 0 and v["vod_id"] == vmeta["id"]]
+    disliked = [v["t"] for v in fb if v["vote"] < 0 and v["vod_id"] == vmeta["id"]] + list(keep_t or [])
     if model:
         likes, dislikes = taste.top_traits(model)
         print(f"[취향] 👍 {model['n_pos']} · 🤷 {model.get('n_mid', 0)} · 👎 {model['n_neg']} 학습 반영"
@@ -400,12 +401,27 @@ def cache_dir(lib: str, vid: str) -> str:
     return os.path.join(lib, "_cache", vid)
 
 
-def remove_previous(lib: str, vid: str) -> None:
+def rated_previous(lib: str, vid: str) -> list[dict]:
+    """다시 고르기 전에: 이미 👍/🤷 받은 컷은 그대로 남김 (새 기준에 안 맞아도 사라지지 않게)."""
+    from . import taste
+    pj = os.path.join(cache_dir(lib, vid), "picks.json")
+    if not os.path.exists(pj):
+        return []
+    with open(pj, encoding="utf-8") as f:
+        old = json.load(f)
+    fb = taste.load_feedback(lib)
+    return [p for p in old if taste.vote_of(fb, p["vod_id"], p["t"]) > 0
+            and os.path.exists(os.path.join(lib, p["file"]))]
+
+
+def remove_previous(lib: str, vid: str, keep: set | None = None) -> None:
     pj = os.path.join(cache_dir(lib, vid), "picks.json")
     if not os.path.exists(pj):
         return
     with open(pj, encoding="utf-8") as f:
         for p in json.load(f):
+            if keep and p.get("file") in keep:
+                continue
             for k in ("file", "full_file"):
                 if p.get(k):
                     fp = os.path.join(lib, p[k])
@@ -454,9 +470,12 @@ def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root
     missing = [g["file"] for g in meta["segments"] if not os.path.exists(g["file"])]
     if missing:
         raise SystemExit(f"원본 영상이 없어서 저장할 수 없어요: {missing[0]}")
-    remove_previous(lib, vmeta["id"])
+    kept = rated_previous(lib, vmeta["id"])
+    if kept:
+        print(f"[유지] 이미 👍/🤷 평가한 {len(kept)}장은 그대로 두고 나머지만 다시 골라요")
+    remove_previous(lib, vmeta["id"], keep={p["file"] for p in kept})
     t_ex = time.time()
-    saved = export(df, meta, vmeta, cfg, models, lib)
+    saved = kept + export(df, meta, vmeta, cfg, models, lib, keep_t=[p["t"] for p in kept])
     LAST_RUN["export_sec"] = time.time() - t_ex
     with open(os.path.join(cd, "picks.json"), "w", encoding="utf-8") as f:
         json.dump(saved, f, ensure_ascii=False, indent=2)
