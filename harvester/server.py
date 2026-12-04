@@ -69,6 +69,12 @@ class FinishWorker(threading.Thread):
                     print("\n[완성본] 👍 컷 자동 처리 준비 중… (처음 한 번은 AI 도구·모델 설치로 오래 걸려요)")
                     self.fin = finish.Finisher(self.model_dir, self.cfg)
                 rep = finish.finish_one(self.fin, lib, file)
+                # 만드는 사이에 👍를 취소했으면 완성본도 지움
+                with self.lock:
+                    cancelled = self.status.get((lib, file)) != "만드는 중"
+                if cancelled:
+                    finish.remove_output(lib, file)
+                    continue
                 msg = "마이크 지움 + 누끼" if rep["mic"] else ("누끼 (마이크 못 찾음)" if rep.get("mic_on") else "누끼")
                 print(f"[완성본] ✓ {file} — {msg}" + (f"  ⚠ {rep['warn']}" if rep.get("warn") else ""))
                 with self.lock:
