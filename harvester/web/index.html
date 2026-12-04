@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>컷 갤러리</title>
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--fg:#1d1c1a;--mut:#8a867e;--line:#e4e1da;--acc:#1f6f5c;--star:#e2a400}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.5 "Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
+header{position:sticky;top:0;z-index:5;background:rgba(246,245,242,.92);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);padding:18px 28px 12px}
+.top{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+h1{font-size:22px;font-weight:700;margin:0;letter-spacing:-.01em}
+.meta{color:var(--mut);font-size:13px}
+.new{display:none;background:var(--acc);color:#fff;border-radius:99px;padding:2px 10px;font-size:12px;cursor:pointer}
+.sp{flex:1}
+button,.btn{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;
+  padding:6px 12px;cursor:pointer;text-decoration:none}
+button:hover,.btn:hover{border-color:var(--acc);color:var(--acc)}
+button.pri{background:var(--fg);color:#fff;border-color:var(--fg)}
+button.pri:hover{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.chips button{border-radius:99px;padding:3px 11px;font-size:13px;color:var(--mut)}
+.chips button.on{background:var(--fg);border-color:var(--fg);color:#fff}
+main{padding:22px 28px 60px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;cursor:zoom-in;
+  transition:transform .12s,box-shadow .12s}
+.c:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.07)}
+.c.star{border-color:var(--star)}
+.im{aspect-ratio:1/1;display:flex;align-items:flex-end;justify-content:center;
+  background:repeating-conic-gradient(#ecebe7 0 25%,#f8f7f4 0 50%) 0 0/18px 18px}
+.c.orig .im{background:#eceae5}
+.im img{max-width:100%;max-height:100%;object-fit:contain;display:block}
+.info{display:flex;align-items:center;gap:6px;padding:8px 10px;font-size:12px;color:var(--mut)}
+.info .s{color:var(--star);font-size:14px}
+.info .tg{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
+.info a{color:var(--fg);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:1px 7px}
+.info a:hover{border-color:var(--acc);color:var(--acc)}
+.empty,.gate{max-width:420px;margin:80px auto;text-align:center;color:var(--mut)}
+.gate input{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:8px;width:220px;margin-right:6px}
+#lb{position:fixed;inset:0;z-index:9;background:rgba(20,19,17,.94);display:none;flex-direction:column;
+  align-items:center;justify-content:center;gap:14px}
+#lb.on{display:flex}
+#lb .fr{max-width:92vw;max-height:80vh;display:flex;background:repeating-conic-gradient(#d9d7d2 0 25%,#f1f0ec 0 50%) 0 0/20px 20px;border-radius:8px}
+#lb.orig .fr{background:none}
+#lb img{max-width:92vw;max-height:80vh;display:block}
+#lb .bar{display:flex;gap:10px;align-items:center;color:#c9c6bf;font-size:13px}
+#lb .bar a,#lb .bar button{background:#2a2926;border-color:#3a3935;color:#eee}
+#lb .bar a:hover,#lb .bar button:hover{border-color:#fff}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--fg);color:#fff;
+  border-radius:10px;padding:9px 16px;font-size:13px;display:none;z-index:10}
+@media (max-width:600px){header,main{padding-left:14px;padding-right:14px}.g{grid-template-columns:repeat(2,1fr);gap:10px}}
+</style>
+</head>
+<body>
+<header id="hd" style="display:none">
+  <div class="top">
+    <h1 id="ttl">컷 갤러리</h1>
+    <span class="meta" id="meta"></span>
+    <span class="new" id="newb"></span>
+    <span class="sp"></span>
+    <button class="pri" id="zip">⬇ 보이는 것 전부 받기 (zip)</button>
+  </div>
+  <div class="chips" id="chips"></div>
+</header>
+<main id="main"></main>
+<div id="lb"><div class="fr"><img alt=""></div>
+  <div class="bar"><span id="lbinfo"></span><a class="btn" id="lbdl" download>⬇ 받기</a>
+  <button id="lbprev">←</button><button id="lbnext">→</button><button id="lbx">닫기 (Esc)</button></div></div>
+<div id="toast"></div>
+<script src="jszip.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+let data = null, chip = null, shown = [], cur = -1, code = null, dataUrl = null, seen = new Set();
+function toast(t, ms = 2500) { const e = $('#toast'); e.textContent = t; e.style.display = 'block';
+  clearTimeout(toast.h); toast.h = setTimeout(() => e.style.display = 'none', ms); }
+async function sha256(s) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function gate(msg) {
+  $('#hd').style.display = 'none';
+  $('#main').innerHTML = `<div class="gate"><p>${msg}</p><p><input id="code" placeholder="공유 코드" autocomplete="off">`
+    + `<button class="pri" id="go">열기</button></p></div>`;
+  $('#go').onclick = () => { location.hash = $('#code').value.trim(); };
+  $('#code').onkeydown = e => { if (e.key === 'Enter') $('#go').click(); };
+}
+async function load(first) {
+  try {
+    const r = await fetch(dataUrl + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) { if (first) gate('공유 코드가 맞지 않아요. 받은 링크를 그대로 열어주세요.'); return; }
+    const d = await r.json();
+    const fresh = data ? d.items.filter(x => !seen.has(x.id + x.v)) : [];
+    data = d;
+    if (first) { d.items.forEach(x => seen.add(x.id + x.v)); render(); }
+    else if (fresh.length || d.updated !== (load.last || d.updated)) {
+      const nb = $('#newb'); nb.textContent = fresh.length ? `새 사진 ${fresh.length}장 · 눌러서 보기` : '업데이트됨 · 눌러서 보기';
+      nb.style.display = 'inline-block';
+      nb.onclick = () => { d.items.forEach(x => seen.add(x.id + x.v)); nb.style.display = 'none'; render(); };
+    }
+    load.last = d.updated;
+  } catch (e) { if (first) gate('불러오지 못했어요. 잠시 뒤 새로고침 해주세요.'); }
+}
+function sorted() {
+  return data.items.slice().sort((a, b) => (b.star - a.star) || ((b.q || 0) - (a.q || 0)));
+}
+function render() {
+  $('#hd').style.display = '';
+  $('#ttl').textContent = data.title || '컷 갤러리';
+  const up = new Date(data.updated);
+  $('#meta').textContent = `${data.items.length}장 · ${up.toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })} 업데이트`;
+  const cnt = {};
+  data.items.forEach(x => (x.tags || []).forEach(t => cnt[t] = (cnt[t] || 0) + 1));
+  const nStar = data.items.filter(x => x.star).length;
+  const keys = [[null, `전체 ${data.items.length}`]].concat(nStar ? [['__star', `⭐ 베스트 ${nStar}`]] : [],
+    Object.entries(cnt).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, `${k} ${v}`]));
+  if (chip && !keys.some(k => k[0] === chip)) chip = null;
+  $('#chips').innerHTML = '';
+  keys.forEach(([k, label]) => { const b = document.createElement('button'); b.textContent = label;
+    b.className = k === chip ? 'on' : ''; b.onclick = () => { chip = k; render(); }; $('#chips').appendChild(b); });
+  shown = sorted().filter(x => !chip || (chip === '__star' ? x.star : (x.tags || []).includes(chip)));
+  if (!shown.length) { $('#main').innerHTML = '<div class="empty">아직 사진이 없어요.</div>'; return; }
+  const g = document.createElement('div'); g.className = 'g';
+  shown.forEach((x, i) => {
+    const c = document.createElement('div');
+    c.className = 'c' + (x.star ? ' star' : '') + (x.mode === 'orig' ? ' orig' : '');
+    c.innerHTML = `<div class="im"><img loading="lazy" src="i/${x.id}.webp?v=${x.v}" alt=""></div>`
+      + `<div class="info">${x.star ? '<span class="s">★</span>' : ''}<span class="tg">${(x.tags || []).join(' · ')}</span>`
+      + `<a href="f/${x.id}.png?v=${x.v}" download="${x.name}" title="원본 받기">⬇</a></div>`;
+    c.querySelector('.info a').onclick = e => e.stopPropagation();
+    c.onclick = () => openLb(i);
+    g.appendChild(c);
+  });
+  $('#main').innerHTML = ''; $('#main').appendChild(g);
+}
+function openLb(i) {
+  cur = (i + shown.length) % shown.length; const x = shown[cur];
+  $('#lb img').src = `f/${x.id}.png?v=${x.v}`;
+  $('#lb').classList.toggle('orig', x.mode === 'orig');
+  $('#lbdl').href = `f/${x.id}.png?v=${x.v}`; $('#lbdl').setAttribute('download', x.name);
+  $('#lbinfo').textContent = [`${cur + 1} / ${shown.length}`, (x.tags || []).join(' · '), `${x.w}×${x.h}`].filter(Boolean).join('  ·  ');
+  $('#lb').classList.add('on');
+}
+function closeLb() { $('#lb').classList.remove('on'); }
+$('#lbx').onclick = closeLb; $('#lbprev').onclick = () => openLb(cur - 1); $('#lbnext').onclick = () => openLb(cur + 1);
+$('#lb').onclick = e => { if (e.target.id === 'lb') closeLb(); };
+document.addEventListener('keydown', e => { if (!$('#lb').classList.contains('on')) return;
+  if (e.key === 'Escape') closeLb(); if (e.key === 'ArrowLeft') openLb(cur - 1); if (e.key === 'ArrowRight') openLb(cur + 1); });
+$('#zip').onclick = async () => {
+  if (!shown.length) return;
+  const b = $('#zip'); b.disabled = true; const zip = new JSZip(); let n = 0;
+  try {
+    for (const x of shown) {
+      b.textContent = `받는 중… ${++n}/${shown.length}`;
+      const r = await fetch(`f/${x.id}.png?v=${x.v}`); zip.file(x.name, await r.blob());
+    }
+    b.textContent = '압축 중…';
+    const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = `${data.title || '컷'}_${shown.length}장.zip`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch (e) { toast('받기에 실패했어요. 다시 시도해주세요.'); }
+  b.disabled = false; b.textContent = '⬇ 보이는 것 전부 받기 (zip)';
+};
+async function start() {
+  code = decodeURIComponent(location.hash.slice(1)).trim();
+  if (!code) { gate('이 갤러리는 공유 받은 링크로만 볼 수 있어요.'); return; }
+  dataUrl = 'd/' + (await sha256('cut-gallery|' + code)) + '.json';
+  data = null; await load(true);
+}
+window.addEventListener('hashchange', start);
+setInterval(() => { if (data) load(false); }, 60000);
+start();
+</script>
+</body>
+</html>

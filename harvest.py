@@ -249,6 +249,12 @@ def cmd_finish(a):
     for w in warns:
         print("  ⚠", w)
     print(f"[완료] → {os.path.join(lib, finish.OUT_DIR)}")
+    try:
+        from harvester import netsync
+        if netsync.ready():
+            netsync.sync(os.path.dirname(os.path.abspath(lib)))
+    except Exception as e:
+        print(f"[웹] 외부 공유 갤러리 올리기 실패: {e}")
 
 
 def cmd_import(a):
@@ -285,6 +291,40 @@ def open_path(p: str) -> None:
         pass
 
 
+def web_menu(root: str) -> None:
+    """외부 공유용 웹 갤러리 설정 + 지금 올리기."""
+    import webbrowser
+    from harvester import netsync
+    c = netsync.load_conf()
+    if not c.get("site_id"):
+        print("웹 갤러리 사이트 정보(netlify.json)가 없어요. Claude에게 '웹 갤러리 설정 파일' 을 다시 만들어 달라고 해주세요.")
+        return
+    if not c.get("token"):
+        print("\n[웹] 처음 한 번만: Netlify '접근 키(토큰)'를 만들어서 붙여넣어 주세요.")
+        print("  1) 지금 열리는 Netlify 페이지에서 'New access token' 누르기")
+        print("  2) 이름은 아무거나 (예: 컷갤러리), 만료(Expiration)는 'No expiration' 추천")
+        print("  3) 'Generate token' → 나온 긴 글자를 복사해서 아래에 붙여넣고 엔터")
+        print("  (이 키는 이 컴퓨터의 netlify.json 에만 저장돼요. 다른 사람이나 채팅에 보여주지 마세요.)")
+        webbrowser.open("https://app.netlify.com/user/applications#personal-access-tokens")
+        tok = input("키 붙여넣기: ").strip()
+        if not tok:
+            return
+        c["token"] = tok
+        netsync.save_conf(c)
+    try:
+        netsync.sync(root)
+    except Exception as e:
+        print(f"[웹] 올리기 실패: {e}")
+        if "키" in str(e):
+            c.pop("token", None)
+            netsync.save_conf(c)
+        return
+    url = netsync.share_url(c)
+    print(f"\n[웹] 공유 링크 (이 링크를 받은 사람만 볼 수 있어요):\n   {url}")
+    print("   갤러리(5번)를 켜 두면 👍로 누끼가 만들어질 때마다 30초 안에 자동으로 반영돼요.")
+    webbrowser.open(url)
+
+
 def open_gallery(root: str, lib: str) -> None:
     """로컬 서버로 갤러리 열기 (👍/👎 저장되도록)."""
     import webbrowser
@@ -307,6 +347,13 @@ def open_gallery(root: str, lib: str) -> None:
     from harvester import finish
     threading.Thread(target=finish.migrate_outputs, args=(lib,), daemon=True).start()
     print(f"[갤러리] {url}\n   👍/👎 누르는 동안 이 검은 창은 켜 두세요.")
+    try:
+        from harvester import netsync
+        if netsync.ready():
+            netsync.start_auto(root)               # 외부 공유 갤러리 자동 반영
+            print(f"[웹] 외부 공유 갤러리도 자동으로 맞춰둘게요 → {netsync.share_url(netsync.load_conf())}")
+    except Exception as e:
+        print(f"[웹] 자동 반영 시작 못 함: {e}")
     if (cfg.get("finish") or {}).get("auto", True):
         print("   👍 누른 컷은 이 창에서 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요.")
         n = server.queue_pending(lib)
@@ -342,6 +389,7 @@ def menu(parser) -> None:
         print(" 6) 결과 폴더 열기")
         print(" 7) 👍 컷 완성본 한꺼번에 만들기  (배경 누끼)")
         print(" 8) 모아둔 사진 가져오기  (캠 영역만 잘라서 갤러리에 → 평가)")
+        print(" 9) 외부 공유용 웹 갤러리  (누끼 완성본 → 인터넷 링크로 공유)")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -412,6 +460,8 @@ def menu(parser) -> None:
                 a = parser.parse_args(["import", src, "--name", name, "--out", root])
                 for lib in a.func(a) or []:
                     open_gallery(root, lib)
+            elif c == "9":
+                web_menu(root)
             elif c == "0":
                 return
         except SystemExit as e:

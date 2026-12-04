@@ -5,3 +5,4 @@ __pycache__/
 .installed
 *.part
 *.tmp
+netlify.json
