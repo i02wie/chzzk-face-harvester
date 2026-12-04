@@ -389,6 +389,13 @@ def refine(seg: dict, pick: dict, row, base_row: pd.Series,
     blink_pen = np.zeros(len(var))
     if not (set(pick.get("tags", [pick["category"]])) & eye_tags) and "blink" in var:
         blink_pen = ((var["blink"].fillna(0).to_numpy() - 0.35) / 0.35).clip(0, 1)
+    if pick["axis"] == "은근":
+        # 은근한 표정: 그 표정이 가장 분명한 프레임, 단 크게 움직인 프레임보다 선명하고 눈 뜬 프레임
+        sc = scoring.expression_scores(var, {cat: cfg["expressions"][cat]})[cat].to_numpy()
+        dt = np.array([abs(t - pick["t"]) for t, _ in burst])
+        total = sc + 0.5 * sh_n - 1.2 * blink_pen - 0.3 * dt
+        k = int(np.argmax(total))
+        return burst[k][0], burst[k][1], feats[k], roi
     if pick["axis"] == "일상":
         # 평범한 컷: 크게 터진 프레임이 아니라 선명하고 눈 뜬, 원래 시각에 가까운 프레임
         dt = np.array([abs(t - pick["t"]) for t, _ in burst])

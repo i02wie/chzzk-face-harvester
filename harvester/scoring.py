@@ -344,6 +344,29 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
             if cnt >= n_big:
                 break
 
+    # 은근: 크게 터지진 않았지만 뜻이 담긴 표정 (살짝 썩소, 살짝 갸웃 …)
+    #   기준(min_score)엔 못 미치지만 분명히 드러나 있고, 0.7초 이상 유지되고, 몸은 차분할 때
+    n_sub = int(sel.get("subtle_per_category", 0))
+    if n_sub > 0:
+        lo = float(sel.get("subtle_min_score", 0.3))
+        skip_cats = set(sel.get("subtle_skip", []))
+        blink_v = var["blink"].fillna(1).to_numpy() if "blink" in var else np.zeros(len(df))
+        taken = np.array([p["t"] for p in picks]) if picks else np.zeros(0)
+        far = (np.min(np.abs(t[:, None] - taken[None, :]), axis=1) >= sel["min_gap_sec"]) if taken.size \
+            else np.ones(len(t), bool)
+        thr_e = cfg["expression_min_score"]
+        for name in ex.columns:
+            if name in skip_cats:
+                continue
+            s = ex[name].to_numpy()
+            cand = face_mask & ~skip & far & (s >= lo) & (s < thr_e) & (blink_v < 0.45)
+            if not cand.any():
+                continue
+            rank = np.where(cand, s * calm_rank * boost, -1.0)
+            for k in pick_moments(t, np.where(cand, s, 0), rank, lo, 2, sel["min_gap_sec"], n_sub):
+                add("은근", name, k, s[k])
+                picks[-1]["subtle"] = True
+
     # 일상: 평소의 평범한 얼굴도 다양하게 (방송 전체에서, 서로 다르게 생긴 얼굴끼리 묶어 묶음마다 1장)
     n_day = int(sel.get("everyday", 0))
     if n_day > 0:
@@ -355,5 +378,7 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
         k = p["idx"]
         tags = [c for c in ex.columns if ex.at[df.index[k], c] >= cfg["expression_min_score"]]
         tags += [c for c in ge.columns if ge.at[df.index[k], c] >= cfg["gesture_min_score"]]
+        if p.get("subtle"):
+            tags = [p["category"], "은근"]
         p["tags"] = tags
     return picks, base
