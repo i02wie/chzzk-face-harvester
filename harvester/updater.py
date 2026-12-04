@@ -32,13 +32,33 @@ def update(root: str, quiet: bool = False) -> bool:
     base = os.environ.get("HARVEST_UPDATE_BASE", "")
     ver_url = f"{base}/VERSION" if base else f"https://raw.githubusercontent.com/{repo}/{branch}/VERSION"
     zip_url = f"{base}/repo.zip" if base else f"https://codeload.github.com/{repo}/zip/refs/heads/{branch}"
-    try:
-        with urllib.request.urlopen(ver_url, timeout=8) as r:
-            remote = r.read().decode().strip()
-    except Exception as e:
-        if not quiet:
-            print(f"업데이트 확인 실패 (인터넷/저장소 확인): {e}")
-        return False
+    remote = None
+    if not base:
+        # GitHub API로 먼저 (raw 주소는 몇 분씩 예전 버전을 보여줄 때가 있음)
+        try:
+            api = f"https://api.github.com/repos/{repo}/contents/VERSION?ref={branch}"
+            req = urllib.request.Request(api, headers={"Accept": "application/vnd.github.raw",
+                                                       "User-Agent": "chzzk-face-harvester"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                remote = r.read().decode().strip()
+            req = urllib.request.Request(f"https://api.github.com/repos/{repo}/commits/{branch}",
+                                         headers={"Accept": "application/vnd.github.sha",
+                                                  "User-Agent": "chzzk-face-harvester"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                sha = r.read().decode().strip()
+            if len(sha) == 40:
+                zip_url = f"https://codeload.github.com/{repo}/zip/{sha}"   # 방금 올린 그 버전 그대로
+        except Exception:
+            remote = None
+    if not remote:
+        try:
+            import time as _t
+            with urllib.request.urlopen(f"{ver_url}?t={int(_t.time())}", timeout=8) as r:
+                remote = r.read().decode().strip()
+        except Exception as e:
+            if not quiet:
+                print(f"업데이트 확인 실패 (인터넷/저장소 확인): {e}")
+            return False
     local = _read(os.path.join(root, "VERSION"))
     if remote == local:
         if not quiet:
