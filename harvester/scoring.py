@@ -1,0 +1,227 @@
+"""'평소 얼굴' 기준선 → 변화량 → 표정/손동작 점수 → 장면 선택."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+def _bs(df: pd.DataFrame, name: str) -> pd.Series:
+    col = f"bs_{name}"
+    return df[col] if col in df else pd.Series(np.nan, index=df.index)
+
+
+def _mean(df, *names):
+    return pd.concat([_bs(df, n) for n in names], axis=1).mean(axis=1)
+
+
+def raw_variables(df: pd.DataFrame) -> pd.DataFrame:
+    """blendshape를 사람이 읽기 쉬운 변수로 묶음."""
+    v = pd.DataFrame(index=df.index)
+    face = df["face"].astype(bool) if "face" in df else pd.Series(False, index=df.index)
+
+    # 원시 blendshape 전부 (설정에서 이름 그대로 쓸 수 있게)
+    for c in df.columns:
+        if c.startswith("bs_"):
+            v[c[3:]] = df[c]
+
+    v["smile"] = _mean(df, "mouthSmileLeft", "mouthSmileRight")
+    v["smile_asym"] = (_bs(df, "mouthSmileLeft") - _bs(df, "mouthSmileRight")).abs()
+    v["blink"] = _mean(df, "eyeBlinkLeft", "eyeBlinkRight")
+    v["blink_max"] = pd.concat([_bs(df, "eyeBlinkLeft"), _bs(df, "eyeBlinkRight")], axis=1).max(axis=1)
+    v["blink_asym"] = (_bs(df, "eyeBlinkLeft") - _bs(df, "eyeBlinkRight")).abs()
+    v["eyeWide"] = _mean(df, "eyeWideLeft", "eyeWideRight")
+    v["squint"] = _mean(df, "eyeSquintLeft", "eyeSquintRight")
+    v["browDown"] = _mean(df, "browDownLeft", "browDownRight")
+    v["browInnerUp"] = _bs(df, "browInnerUp")
+    v["browUp"] = pd.concat([_bs(df, "browInnerUp"),
+                             _mean(df, "browOuterUpLeft", "browOuterUpRight")], axis=1).max(axis=1)
+    v["frown"] = _mean(df, "mouthFrownLeft", "mouthFrownRight")
+    v["sneer"] = _mean(df, "noseSneerLeft", "noseSneerRight")
+    v["upperLip"] = _mean(df, "mouthUpperUpLeft", "mouthUpperUpRight")
+    v["tension"] = pd.concat([_mean(df, "mouthPressLeft", "mouthPressRight"), v["sneer"],
+                              _mean(df, "mouthStretchLeft", "mouthStretchRight")], axis=1).max(axis=1)
+    gaze_r = _mean(df, "eyeLookOutRight", "eyeLookInLeft")
+    gaze_l = _mean(df, "eyeLookOutLeft", "eyeLookInRight")
+    v["side_gaze"] = (gaze_r - gaze_l).abs()
+    for k in ("yaw", "pitch", "roll"):
+        v[k] = df[k] if k in df else np.nan
+    v.loc[~face] = np.nan
+    return v
+
+
+def baseline(v: pd.DataFrame, fps: float, baseline_min: float) -> pd.DataFrame:
+    """이동 중앙값 기준선 (스트리머마다, 조명·자세가 바뀌어도 따라감)."""
+    win = max(5, int(baseline_min * 60 * fps))
+    base = v.rolling(win, center=True, min_periods=max(3, win // 20)).median()
+    return base.fillna(v.median())
+
+
+def with_baseline(v: pd.DataFrame, base: pd.DataFrame) -> pd.DataFrame:
+    d = (v - base).add_prefix("d_")
+    out = pd.concat([v, d], axis=1)
+    for k in ("yaw", "pitch", "roll"):
+        out[f"{k}_d"] = (v[k] - base[k]).abs()
+    out["head_move"] = out[["yaw_d", "pitch_d", "roll_d"]].max(axis=1)
+    return out
+
+
+def derive_variables(df: pd.DataFrame, fps: float, baseline_min: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+    v = raw_variables(df)
+    base = baseline(v, fps, baseline_min)
+    return with_baseline(v, base), base
+
+
+def _ramp(x: pd.Series, lo: float, hi: float) -> pd.Series:
+    if hi == lo:
+        return (x >= hi).astype(float)
+    return ((x - lo) / (hi - lo)).clip(0, 1)
+
+
+def expression_scores(var: pd.DataFrame, spec: dict) -> pd.DataFrame:
+    s = pd.DataFrame(index=var.index)
+    for name, terms in spec.items():
+        parts = []
+        for key, rng in terms.items():
+            if key.startswith("_"):
+                continue
+            if key not in var:
+                raise SystemExit(f"[설정 오류] 표정 '{name}' 의 변수 '{key}' 를 모르겠어요.")
+            parts.append(_ramp(var[key], float(rng[0]), float(rng[1])))
+        s[name] = pd.concat(parts, axis=1).min(axis=1).fillna(0.0) if parts else 0.0
+    return s
+
+
+def gesture_scores(df: pd.DataFrame, spec: dict) -> pd.DataFrame:
+    s = pd.DataFrame(index=df.index)
+    for name, key in spec.items():
+        col = f"g_{key}"
+        s[name] = df[col].fillna(0.0) if col in df else 0.0
+    return s
+
+
+def exclusive(scores: pd.DataFrame) -> pd.DataFrame:
+    """한 순간은 가장 강한 하나의 분류에만 (같은 컷이 폭소/놀람 둘 다 들어가는 것 방지)."""
+    if scores.empty:
+        return scores
+    arr = scores.to_numpy()
+    keep = arr == arr.max(axis=1, keepdims=True)
+    return pd.DataFrame(np.where(keep, arr, 0.0), index=scores.index, columns=scores.columns)
+
+
+def exaggeration(df: pd.DataFrame, var: pd.DataFrame, w: dict, fps: float) -> pd.Series:
+    """'얼마나 과장되고 큼직한가' — 썸네일 각 점수.
+    분류 확신도가 아니라 변화의 '크기'를 본다: 얼굴 찌그러짐, 입 크기, 고개, 몸 움직임, 손, 카메라로 다가옴, 소리."""
+    face = df["face"].astype(bool)
+    bs = [c for c in df.columns if c.startswith("bs_") and c not in ("bs__neutral",)]
+    x = df[bs].where(face)
+    med = x.median()
+    mad = (x - med).abs().median() * 1.4826 + 0.03
+    z = ((x - med) / mad).clip(lower=0).fillna(0).to_numpy()
+    expr = pd.Series(np.sort(z, axis=1)[:, -5:].mean(axis=1) / 6.0, index=df.index).clip(upper=2)
+
+    mouth = (var["jawOpen"] if "jawOpen" in var else pd.Series(0, index=df.index)).fillna(0) / 0.6
+    head = (var["head_move"] / 30.0).fillna(0).clip(upper=2)
+
+    win = max(5, int(3 * 60 * fps))
+    mo = df["motion"] if "motion" in df else pd.Series(np.nan, index=df.index)
+    mo_med = mo.rolling(win, center=True, min_periods=3).median()
+    mo_mad = (mo - mo_med).abs().rolling(win, center=True, min_periods=3).median() * 1.4826 + 0.004
+    motion = ((mo - mo_med) / mo_mad / 6.0).clip(0, 2).fillna(0)
+
+    ha = df["hand_area"] if "hand_area" in df else pd.Series(0.0, index=df.index)
+    hands = (ha.fillna(0) * 8).clip(upper=1.5) + 0.2 * (df["n_hands"] > 0)
+
+    fa = ((df["fx1"] - df["fx0"]) * (df["fy1"] - df["fy0"])).where(face)
+    fa_base = fa.rolling(max(5, int(10 * 60 * fps)), center=True, min_periods=3).median()
+    lean = ((fa / fa_base - 1.0) / 0.5).clip(0, 2).fillna(0)
+
+    audio = (df["audio_z"].clip(lower=0) / 3.0).clip(upper=2).fillna(0) if "audio_z" in df else 0
+
+    total = (w.get("face", 1.0) * expr + w.get("mouth", 0.6) * mouth + w.get("head", 0.5) * head
+             + w.get("motion", 0.6) * motion + w.get("hands", 0.5) * hands + w.get("lean", 0.4) * lean
+             + w.get("audio", 0.4) * audio)
+    return total.fillna(0)
+
+
+def audio_z(db: pd.Series, fps: float, window_min: float = 5) -> pd.Series:
+    win = max(5, int(window_min * 60 * fps))
+    med = db.rolling(win, center=True, min_periods=3).median()
+    mad = (db - med).abs().rolling(win, center=True, min_periods=3).median() * 1.4826 + 1.0
+    return ((db - med) / mad).fillna(0)
+
+
+def pick_moments(t: np.ndarray, score: np.ndarray, rank: np.ndarray, thr: float,
+                 min_run: int, min_gap: float, max_n: int) -> list[int]:
+    """score>=thr 구간마다 rank가 가장 높은 지점을 뽑고, 시간 간격 두고 상위 max_n개."""
+    active = score >= thr
+    idx = np.flatnonzero(active)
+    if not len(idx):
+        return []
+    # 연속 구간으로 묶기 (min_run==1이면 1샘플 끊김은 같은 구간으로 봄)
+    max_step = 1 if min_run > 1 else 2
+    runs = np.split(idx, np.flatnonzero(np.diff(idx) > max_step) + 1)
+    cand = [int(r[np.argmax(rank[r])]) for r in runs if len(r) >= min_run]
+    cand.sort(key=lambda k: -rank[k])
+    chosen: list[int] = []
+    for k in cand:
+        if all(abs(t[k] - t[c]) >= min_gap for c in chosen):
+            chosen.append(k)
+        if len(chosen) >= max_n:
+            break
+    return chosen
+
+
+def select(df: pd.DataFrame, cfg: dict, fps: float) -> tuple[list[dict], pd.DataFrame]:
+    """분류마다 '과장도'가 큰 순간을 우선으로 뽑는다."""
+    sel = cfg["selection"]
+    var, base = derive_variables(df, fps, cfg["analysis"]["baseline_window_min"])
+    if "audio_db" in df:
+        df = df.assign(audio_z=audio_z(df["audio_db"], fps))
+    ex = exclusive(expression_scores(var, cfg["expressions"]))
+    ge = exclusive(gesture_scores(df, cfg["gestures"]))
+    exa = exaggeration(df, var, cfg.get("exaggeration", {}), fps).to_numpy()
+    # 과장도 백분위 (이 VOD 안에서 상위 몇 %인지) — 파일 이름 숫자
+    pct = pd.Series(exa).rank(pct=True).to_numpy()
+    t = df["t"].to_numpy()
+    min_pct = float(sel.get("min_exaggeration_pct", 0)) / 100
+
+    def add(axis, name, k, cat_score):
+        picks.append({"axis": axis, "category": name, "idx": int(k), "t": float(t[k]),
+                      "score": float(cat_score), "exag": float(exa[k]), "pct": float(pct[k])})
+
+    picks: list[dict] = []
+    for axis, scores, thr, spec in (
+        ("표정", ex, cfg["expression_min_score"], cfg["expressions"]),
+        ("손동작", ge, cfg["gesture_min_score"], cfg["gestures"]),
+    ):
+        for name in scores.columns:
+            s = scores[name].to_numpy()
+            # 분류는 '문턱'만 넘으면 되고, 순위는 과장도가 결정
+            rank = exa * (0.6 + 0.4 * s)
+            rank = np.where(pct >= min_pct, rank, -1.0)
+            min_run = int(spec[name].get("_min_run", 1)) if isinstance(spec[name], dict) else 1
+            for k in pick_moments(t, np.where(rank >= 0, s, 0), rank, thr, min_run,
+                                  sel["min_gap_sec"], sel["max_per_category"]):
+                add(axis, name, k, s[k])
+
+    # 큰리액션: 분류는 안 되지만 과장도 최상위인 순간
+    n_big = int(sel.get("big_reactions", 0))
+    if n_big > 0 and len(exa):
+        thr = float(np.quantile(exa, 0.97))
+        taken = np.array([p["t"] for p in picks]) if picks else np.zeros(0)
+        cnt = 0
+        for k in pick_moments(t, exa, exa, thr, 1, sel["min_gap_sec"] * 2, n_big * 3):
+            if taken.size and np.min(np.abs(taken - t[k])) < sel["min_gap_sec"]:
+                continue
+            add("큰리액션", "큰리액션", k, 1.0)
+            cnt += 1
+            if cnt >= n_big:
+                break
+
+    # 같은 시점에 표정+손동작이 겹치면 태그로 서로 표시
+    for p in picks:
+        k = p["idx"]
+        tags = [c for c in ex.columns if ex.at[df.index[k], c] >= cfg["expression_min_score"]]
+        tags += [c for c in ge.columns if ge.at[df.index[k], c] >= cfg["gesture_min_score"]]
+        p["tags"] = tags
+    return picks, base

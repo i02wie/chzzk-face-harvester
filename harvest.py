@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""치지직 다시보기 → 표정·손동작 썸네일 소스 수집기.
+
+그냥 실행하면 메뉴가 나와요:   python harvest.py   (또는 실행.bat / 실행.command 더블클릭)
+
+명령으로 쓰기:
+  python harvest.py run <치지직 VOD URL 또는 영상파일> [--test]
+  python harvest.py reselect <라이브러리 폴더>
+  python harvest.py clean <라이브러리 폴더> --backend comfyui --workflow 워크플로.json
+  python harvest.py update
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+
+# ── 시작 준비: 자동 업데이트 → 필요한 패키지 자동 설치 ─────────
+
+def bootstrap(skip_update: bool) -> None:
+    if not skip_update and not os.environ.get("HARVEST_UPDATED"):
+        from harvester import updater
+        try:
+            if updater.update(HERE, quiet=True):
+                os.environ["HARVEST_UPDATED"] = "1"
+                os.execv(sys.executable, [sys.executable, *sys.argv])   # 새 코드로 다시 시작
+        except Exception as e:
+            print(f"(업데이트 건너뜀: {e})")
+
+    req = os.path.join(HERE, "requirements.txt")
+    stamp = os.path.join(HERE, ".installed")
+    with open(req, "rb") as f:
+        h = hashlib.md5(f.read() + sys.version.encode()).hexdigest()
+    done = open(stamp).read().strip() if os.path.exists(stamp) else ""
+    if done != h:
+        print("[준비] 필요한 프로그램 설치 중… (처음 한 번 / 업데이트 후에만, 몇 분 걸릴 수 있어요)")
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                            "-r", req])
+        if r.returncode != 0:
+            raise SystemExit("패키지 설치에 실패했어요. 위 메시지를 Claude에게 보여주세요.")
+        with open(stamp, "w") as f:
+            f.write(h)
+
+
+# ── 설정 ─────────────────────────────────────────────────────
+
+def _merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_cfg(path: str | None = None) -> dict:
+    import yaml
+    with open(os.path.join(HERE, "config.default.yaml"), encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    user = path or os.path.join(HERE, "config.yaml")
+    if os.path.exists(user):
+        with open(user, encoding="utf-8") as f:
+            cfg = _merge(cfg, yaml.safe_load(f) or {})
+    return cfg
+
+
+def hms(s: str | None) -> float | None:
+    if not s:
+        return None
+    sec = 0.0
+    for p in s.strip().split(":"):
+        sec = sec * 60 + float(p)
+    return sec
+
+
+def read_sources(items: list[str]) -> list[str]:
+    out = []
+    for it in items:
+        if it.lower().endswith(".txt") and os.path.exists(it):
+            with open(it, encoding="utf-8") as f:
+                out += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+        else:
+            out.append(it)
+    return out
+
+
+# ── 명령 ─────────────────────────────────────────────────────
+
+def make_ranges(a):
+    """--start/--end 가 있으면 그 구간, --test 면 자동으로 고른 짧은 구간들, 아니면 전체(None)."""
+    from harvester import sources
+    start, end = hms(a.start), hms(a.end)
+    if start is not None or end is not None:
+        return lambda dur: [(start or 0.0, min(end or dur, dur))]
+    if a.test:
+        return lambda dur: sources.pick_test_ranges(dur, a.test_segments, a.test_minutes * 60)
+    return None
+
+
+def cmd_run(a):
+    from harvester import pipeline, sources, video
+    video.require_ffmpeg()
+    cfg = load_cfg(a.config)
+    if a.fps:
+        cfg["analysis"]["fps"] = a.fps
+    models = sources.ensure_models(os.path.join(HERE, "models"))
+    os.makedirs(a.out, exist_ok=True)
+    ranges = make_ranges(a)
+    libs = []
+    for src in read_sources(a.sources):
+        print(f"\n━━ {src}")
+        segments, vmeta = sources.fetch(src, a.out, a.cookies_from_browser, a.max_height, ranges)
+        channel = a.channel
+        if ranges:
+            # 구간 분석 결과는 전체 분석 캐시와 섞이지 않게 따로
+            tag = "test" if a.test and not (a.start or a.end) else \
+                f"{int(hms(a.start) or 0)}-{int(hms(a.end) or 0)}"
+            vmeta["id"] = f"{vmeta['id']}_{tag}"
+            if tag == "test":
+                channel = f"{a.channel or vmeta.get('channel') or 'local'}_테스트"
+        print(f"   {vmeta.get('channel') or ''} · {vmeta.get('title')}")
+        print("   분석 구간: " + ", ".join(
+            f"{sources._hms(g['offset'] + g['start'])}~{sources._hms(g['offset'] + g['end'])}" for g in segments))
+        libs.append(pipeline.run_one(segments, vmeta, cfg, models, a.out, channel,
+                                     pipeline.parse_roi(a.roi), a.reanalyze))
+        if a.delete_video and vmeta.get("url"):
+            for f in {g["file"] for g in segments}:
+                os.remove(f)
+    return libs
+
+
+def cmd_reselect(a):
+    from harvester import pipeline, sources, video
+    video.require_ffmpeg()
+    cfg = load_cfg(a.config)
+    models = sources.ensure_models(os.path.join(HERE, "models"))
+    metas = sorted(glob.glob(os.path.join(a.library, "_cache", "*", "meta.json")))
+    if a.vod:
+        metas = [m for m in metas if os.path.basename(os.path.dirname(m)) == a.vod]
+    if not metas:
+        raise SystemExit("이 폴더에서 분석 캐시를 찾지 못했어요.")
+    lib = os.path.abspath(a.library)
+    for mp in metas:
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+        print(f"\n━━ {m['video'].get('title')}")
+        pipeline.run_one(m["analysis"]["segments"], m["video"], cfg, models, os.path.dirname(lib),
+                         os.path.basename(lib), "auto", reanalyze=False)
+    return [lib]
+
+
+def cmd_clean(a):
+    from harvester import cleanup
+    if a.backend == "comfyui":
+        if not a.workflow:
+            raise SystemExit("--workflow 에 ComfyUI API 포맷 JSON 경로를 주세요. (README 'ComfyUI 연결' 참고)")
+        cleanup.clean_comfyui(a.library, a.workflow, a.comfy_url, a.remove, a.only, a.full, a.overwrite)
+    else:
+        cleanup.clean_rembg(a.library, a.rembg_model, a.only, a.full, a.overwrite)
+
+
+def cmd_update(a):
+    from harvester import updater
+    updater.update(HERE, quiet=False)
+
+
+# ── 메뉴 (아무 인자 없이 실행했을 때) ─────────────────────────
+
+def open_path(p: str) -> None:
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(p)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.run(["open", p])
+        else:
+            subprocess.run(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _libraries(root: str) -> list[str]:
+    return sorted(d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_cache")))
+
+
+def _choose_library(root: str) -> str | None:
+    libs = _libraries(root)
+    if not libs:
+        print("아직 결과 폴더가 없어요. 먼저 1번이나 2번으로 수집해주세요.")
+        return None
+    for i, d in enumerate(libs, 1):
+        print(f"  {i}) {os.path.basename(d)}")
+    s = input("번호: ").strip()
+    return libs[int(s) - 1] if s.isdigit() and 0 < int(s) <= len(libs) else None
+
+
+def menu(parser) -> None:
+    root = os.path.join(HERE, "library")
+    while True:
+        print("\n━━━━━━━━ 치지직 표정 수집기 ━━━━━━━━")
+        print(" 1) 테스트로 짧게 수집  (방송 앞·중간·뒤 3분씩 4구간만 받아서)")
+        print(" 2) 전체 수집")
+        print(" 3) 기준 바꿔서 다시 고르기  (config.yaml 고친 뒤)")
+        print(" 4) 배경 지우기  (rembg / ComfyUI)")
+        print(" 5) 결과 폴더 열기")
+        print(" 0) 끝내기")
+        try:
+            c = input("번호: ").strip()
+        except EOFError:
+            return
+        try:
+            if c in ("1", "2"):
+                url = input("치지직 다시보기 주소 (여러 개면 띄어쓰기로): ").strip().split()
+                if not url:
+                    continue
+                args = ["run", *url, "--out", root]
+                if c == "1":
+                    args.append("--test")
+                rng = input("특정 구간만? 예) 1:20:00-2:00:00  (그냥 엔터 = 안 함): ").strip()
+                if rng and "-" in rng:
+                    s, e = rng.split("-", 1)
+                    args = [x for x in args if x != "--test"] + ["--start", s, "--end", e]
+                a = parser.parse_args(args)
+                for lib in a.func(a) or []:
+                    open_path(os.path.join(lib, "index.html"))
+            elif c == "3":
+                lib = _choose_library(root)
+                if lib:
+                    a = parser.parse_args(["reselect", lib])
+                    a.func(a)
+                    open_path(os.path.join(lib, "index.html"))
+            elif c == "4":
+                lib = _choose_library(root)
+                if not lib:
+                    continue
+                wf = input("ComfyUI 워크플로(API JSON) 경로 — 없으면 엔터 (배경만 로컬로 지움): ").strip().strip('"')
+                if wf:
+                    a = parser.parse_args(["clean", lib, "--workflow", wf])
+                else:
+                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rembg[cpu]"])
+                    a = parser.parse_args(["clean", lib, "--backend", "rembg"])
+                a.func(a)
+                open_path(os.path.join(lib, "_정리본"))
+            elif c == "5":
+                os.makedirs(root, exist_ok=True)
+                open_path(root)
+            elif c == "0":
+                return
+        except SystemExit as e:
+            if e.code not in (0, None):
+                print(e)
+        except KeyboardInterrupt:
+            print("\n(중단)")
+        except Exception as e:  # 메뉴는 죽지 않게
+            import traceback
+            traceback.print_exc()
+            print(f"\n⚠ 오류: {e}\n위 메시지를 Claude에게 보여주세요.")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="치지직 다시보기 표정·손동작 수집기")
+    p.add_argument("--no-update", action="store_true", help="시작할 때 업데이트 확인 안 함")
+    sub = p.add_subparsers(dest="cmd")
+
+    r = sub.add_parser("run", help="VOD 분석 + 수집")
+    r.add_argument("sources", nargs="+", help="치지직 VOD URL / 영상 파일 / URL 목록 .txt")
+    r.add_argument("--out", default=os.path.join(HERE, "library"), help="결과 루트 폴더")
+    r.add_argument("--channel", help="스트리머 폴더 이름 (기본: 치지직 채널명)")
+    r.add_argument("--config", help="내 설정 파일 (기본: config.yaml)")
+    r.add_argument("--start", help="분석 시작 (예: 1:20:00). URL이면 이 구간만 다운로드")
+    r.add_argument("--end", help="분석 끝 (예: 3:00:00)")
+    r.add_argument("--test", action="store_true",
+                   help="테스트 모드: 방송 앞·중간·뒤에서 짧은 구간 몇 개만 자동으로 골라 받고 분석")
+    r.add_argument("--test-segments", type=int, default=4, help="테스트 구간 수 (기본 4)")
+    r.add_argument("--test-minutes", type=float, default=3, help="테스트 구간 하나 길이(분, 기본 3)")
+    r.add_argument("--fps", type=float, help="초당 분석 프레임 (설정값 덮어쓰기)")
+    r.add_argument("--roi", default="auto", help="캠 영역: auto | full | x,y,w,h (원본 픽셀)")
+    r.add_argument("--max-height", type=int, default=1080, help="다운로드 최대 해상도")
+    r.add_argument("--cookies-from-browser", help="성인/구독자 전용 VOD: chrome, edge, firefox …")
+    r.add_argument("--reanalyze", action="store_true", help="캐시 무시하고 다시 분석")
+    r.add_argument("--delete-video", action="store_true", help="끝나면 받은 영상 삭제 (reselect 불가)")
+    r.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("reselect", help="설정만 바꿔 다시 고르기 (분석 캐시 사용)")
+    s.add_argument("library", help="스트리머 폴더 (예: library/스트리머명)")
+    s.add_argument("--vod", help="특정 VOD id만")
+    s.add_argument("--config")
+    s.set_defaults(func=cmd_reselect)
+
+    c = sub.add_parser("clean", help="배경/마이크/이어폰 지우기")
+    c.add_argument("library")
+    c.add_argument("--backend", choices=["comfyui", "rembg"], default="comfyui")
+    c.add_argument("--workflow", help="ComfyUI 워크플로 (Export API 포맷 JSON)")
+    c.add_argument("--comfy-url", default="http://127.0.0.1:8188")
+    c.add_argument("--remove", default="microphone. headphones. earphones. earbuds. headset.",
+                   help="PROMPT 노드에 넣을 '지울 물건' 텍스트")
+    c.add_argument("--rembg-model", default="birefnet-portrait")
+    c.add_argument("--only", help="일부 폴더만 (예: 표정/폭소)")
+    c.add_argument("--full", action="store_true", help="캠 크롭 대신 원본 전체 프레임을 처리")
+    c.add_argument("--overwrite", action="store_true")
+    c.set_defaults(func=cmd_clean)
+
+    u = sub.add_parser("update", help="새 버전 받기")
+    u.set_defaults(func=cmd_update)
+
+    g = sub.add_parser("gallery", help="index.html 다시 만들기")
+    g.add_argument("library")
+
+    def _gallery(a):
+        from harvester.gallery import write_gallery
+        print(write_gallery(a.library))
+    g.set_defaults(func=_gallery)
+    return p
+
+
+def main():
+    parser = build_parser()
+    a = parser.parse_args()
+    bootstrap(skip_update=a.no_update or a.cmd == "update")
+    if a.cmd is None:
+        menu(parser)
+    else:
+        a.func(a)
+
+
+if __name__ == "__main__":
+    main()

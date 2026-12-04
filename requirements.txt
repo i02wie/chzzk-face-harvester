@@ -1,0 +1,9 @@
+mediapipe>=0.10.14
+opencv-python>=4.8
+numpy
+pandas
+pyyaml
+tqdm
+yt-dlp>=2024.12.0
+imageio-ffmpeg
+# 배경만 로컬로 지울 때는 메뉴 4번에서 자동 설치 (rembg)

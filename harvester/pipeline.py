@@ -1,0 +1,373 @@
+"""분석 → 선택 → 베스트 프레임 재선정 → 폴더 저장 → 갤러리."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+
+import cv2
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+
+from . import scoring, video
+from .analyze import Analyzer
+from .camfind import FaceFinder, find_cam
+from .gallery import write_gallery
+from .sources import safe_name
+
+
+# ── 이미지 저장 (Windows 한글 경로 대응) ─────────────────────
+
+def imwrite(path: str, rgb: np.ndarray) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    if ok:
+        with open(path, "wb") as f:
+            f.write(buf.tobytes())
+
+
+def dhash(gray: np.ndarray) -> int:
+    small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = (small[:, 1:] > small[:, :-1]).flatten()
+    return int("".join("1" if b else "0" for b in bits), 2)
+
+
+def hamming(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
+
+
+def fmt_time(t: float) -> str:
+    t = int(t)
+    return f"{t // 3600:02d}h{t % 3600 // 60:02d}m{t % 60:02d}s"
+
+
+# ── 1) 분석 ──────────────────────────────────────────────────
+
+def parse_roi(s: str | None):
+    if not s or s == "auto":
+        return "auto"
+    if s in ("full", "none"):
+        return None
+    x, y, w, h = (int(v) for v in s.split(","))
+    return x, y, w, h
+
+
+def analyze_video(segments: list[dict], cfg: dict, models: dict, roi_opt="auto") -> tuple[pd.DataFrame, dict]:
+    """segments: [{file, offset, start, end}] — 시간 t는 방송(VOD) 기준으로 기록."""
+    a = cfg["analysis"]
+    fps = float(a["fps"])
+    chunk = float(a["roi_chunk_min"]) * 60
+    infos = {g["file"]: video.probe(g["file"]) for g in segments}
+
+    img_an = Analyzer(models, video_mode=False)
+    vid_an = Analyzer(models, video_mode=True)
+    finder = FaceFinder(models.get("_dir", "models"), img_an)
+    rows: list[dict] = []
+    rois: list[dict] = []
+    preview: list = []
+    last_roi, last_print = None, None
+    total = int(sum(g["end"] - g["start"] for g in segments) * fps)
+    bar = tqdm(total=total, unit="f", desc="분석", dynamic_ncols=True)
+    try:
+        for si, g in enumerate(segments):
+            path, off, info = g["file"], float(g["offset"]), infos[g["file"]]
+            seg_rows_from = len(rows)
+            c0, seg_end = float(g["start"]), min(float(g["end"]), info.duration)
+            while c0 < seg_end:
+                c1 = min(seg_end, c0 + chunk)
+                if roi_opt == "auto":
+                    scale = 1280 / info.width if info.width > 1280 else 1.0
+                    samples = []
+                    for ts in np.linspace(c0, c1, int(a["roi_samples"]) + 2)[1:-1]:
+                        fr = video.grab_frame(path, float(ts), 1280 if scale < 1 else None)
+                        if fr is not None:
+                            samples.append(fr)
+                    dbg: dict = {}
+                    found = find_cam(samples, finder, float(a["roi_expand_x"]), float(a["roi_expand_y"]), dbg)
+                    if found == "notfound":
+                        roi = last_roi
+                    else:
+                        roi = None if found is None else tuple(int(round(v / scale)) // 2 * 2 for v in found)
+                        last_roi = roi
+                        kind = "캠 풀화면" if roi is None else dbg.get("kind", "")
+                        if (roi, kind) != last_print:
+                            tqdm.write(f"[캠] {sources_hms(off + c0)}~ {kind} {roi or ''}  (검출기: {finder.name})")
+                            last_print = (roi, kind)
+                            if samples:
+                                preview.append((off + c0, samples[len(samples) // 2], found if found else None))
+                else:
+                    roi = roi_opt
+                rois.append({"start": off + c0, "end": off + c1, "roi": roi})
+                rx, ry, rw, rh = roi if roi else (0, 0, info.width, info.height)
+                prev = None
+                for t, frame in video.iter_frames(path, fps, c0, c1, roi, int(a["width"]), info):
+                    r = vid_an.process(frame, int((off + t) * 1000))
+                    # 움직임 크기: 직전 샘플 대비 캠 영역 변화 (큰 액션일수록 큼)
+                    small = cv2.cvtColor(cv2.resize(frame, (64, max(8, 64 * frame.shape[0] // frame.shape[1])),
+                                                    interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+                    r["motion"] = float(np.abs(small - prev).mean() / 255) if prev is not None else np.nan
+                    prev = small
+                    r.update(t=round(off + t, 3), seg=si, rx=rx, ry=ry, rw=rw, rh=rh)
+                    rows.append(r)
+                    bar.update(1)
+                c0 = c1
+            # 오디오 (이 구간만)
+            if len(rows) > seg_rows_from:
+                at, adb = video.audio_loudness(path, start=float(g["start"]), end=seg_end)
+                ts_local = np.array([r["t"] - off for r in rows[seg_rows_from:]])
+                vals = np.interp(ts_local, at, adb) if len(at) else np.full(len(ts_local), np.nan)
+                for r, v in zip(rows[seg_rows_from:], vals):
+                    r["audio_db"] = float(v)
+    finally:
+        bar.close()
+        img_an.close()
+        vid_an.close()
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        raise SystemExit("프레임을 하나도 읽지 못했어요. 영상 파일을 확인해주세요.")
+    for c in ("fx0", "fy0", "fx1", "fy1", "yaw", "pitch", "roll", "audio_db", "motion", "hand_area"):
+        if c not in df:
+            df[c] = np.nan
+
+    meta = {"fps": fps, "rois": rois, "_preview": preview, "face_rate": float(df["face"].mean()),
+            "segments": [{**g, "width": infos[g["file"]].width, "height": infos[g["file"]].height,
+                          "fps_src": infos[g["file"]].fps, "duration": infos[g["file"]].duration}
+                         for g in segments]}
+    return df, meta
+
+
+# ── 2) 베스트 프레임 재선정 ──────────────────────────────────
+
+def sources_hms(t: float) -> str:
+    t = int(t)
+    return f"{t // 3600}:{t % 3600 // 60:02d}:{t % 60:02d}"
+
+
+def save_cam_preview(preview: list, out_path: str) -> None:
+    """캠 인식 결과 확인용 이미지 (초록 박스 = 표정 분석에 쓰는 영역)."""
+    tiles = []
+    for t, fr, box in preview[:6]:
+        im = fr.copy()
+        if box:
+            x, y, w, h = box
+            cv2.rectangle(im, (x, y), (x + w - 1, y + h - 1), (0, 255, 0), 3)
+        else:
+            cv2.rectangle(im, (2, 2), (im.shape[1] - 3, im.shape[0] - 3), (0, 255, 0), 3)
+        cv2.putText(im, sources_hms(t), (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
+        tiles.append(cv2.resize(im, (640, int(640 * im.shape[0] / im.shape[1]))))
+    if tiles:
+        h = max(t.shape[0] for t in tiles)
+        tiles = [np.pad(t, ((0, h - t.shape[0]), (0, 0), (0, 0))) for t in tiles]
+        if len(tiles) == 1:
+            imwrite(out_path, tiles[0])
+            return
+        rows = [np.hstack(tiles[i:i + 2] + ([np.zeros_like(tiles[0])] if len(tiles[i:i + 2]) == 1 else []))
+                for i in range(0, len(tiles), 2)]
+        imwrite(out_path, np.vstack(rows))
+
+
+def _roi_of(row) -> tuple[int, int, int, int]:
+    return int(row["rx"]), int(row["ry"]), int(row["rw"]), int(row["rh"])
+
+
+def _face_px(feat: dict, roi) -> tuple[int, int, int, int] | None:
+    if not feat.get("face"):
+        return None
+    rx, ry, rw, rh = roi
+    return (int(rx + feat["fx0"] * rw), int(ry + feat["fy0"] * rh),
+            int(rx + feat["fx1"] * rw), int(ry + feat["fy1"] * rh))
+
+
+def _sharpness(rgb: np.ndarray, box) -> float:
+    x0, y0, x1, y1 = box
+    crop = rgb[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
+    if crop.size == 0:
+        return 0.0
+    g = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    g = cv2.resize(g, (160, max(8, int(160 * g.shape[0] / max(1, g.shape[1])))))
+    return float(cv2.Laplacian(g, cv2.CV_64F).var())
+
+
+def refine(seg: dict, pick: dict, row, base_row: pd.Series,
+           cfg: dict, an: Analyzer) -> tuple[float, np.ndarray, dict, tuple] | None:
+    sel = cfg["selection"]
+    roi = _roi_of(row)
+    rx, ry, rw, rh = roi
+    w = float(sel["refine_window"])
+    info = video.VideoInfo(seg["width"], seg["height"], seg["fps_src"], seg["duration"])
+    off = float(seg["offset"])
+    burst = [(off + t, fr) for t, fr in
+             video.grab_burst(seg["file"], pick["t"] - off - w, 2 * w, float(sel["refine_fps"]), info)]
+    if not burst:
+        return None
+    aw = int(cfg["analysis"]["width"])
+    feats, sharp = [], []
+    for t, fr in burst:
+        crop = fr[ry:ry + rh, rx:rx + rw]
+        small = cv2.resize(crop, (min(aw, rw), int(rh * min(aw, rw) / rw)), interpolation=cv2.INTER_AREA)
+        f = an.process(small)
+        feats.append(f)
+        box = _face_px(f, roi)
+        sharp.append(_sharpness(fr, box) if box else 0.0)
+    fdf = pd.DataFrame(feats)
+    for c in ("yaw", "pitch", "roll"):
+        if c not in fdf:
+            fdf[c] = np.nan
+    v = scoring.raw_variables(fdf)
+    base = pd.DataFrame([base_row.reindex(v.columns)] * len(v), index=v.index)
+    var = scoring.with_baseline(v, base)
+
+    cat = pick["category"]
+    if pick["axis"] == "표정":
+        sc = scoring.expression_scores(var, {cat: cfg["expressions"][cat]})[cat].to_numpy()
+    elif pick["axis"] == "손동작":
+        sc = scoring.gesture_scores(fdf, {cat: cfg["gestures"][cat]})[cat].to_numpy()
+    else:
+        sc = fdf["face"].fillna(0).to_numpy().astype(float) * pick["score"]
+    # 이 ±0.5초 안에서 표정이 '가장 크게 터진' 프레임 (얼굴 변화 상위 5개 합 + 입 + 고개)
+    dcols = [f"d_{c[3:]}" for c in fdf.columns if c.startswith("bs_") and f"d_{c[3:]}" in var]
+    dz = var[dcols].clip(lower=0).fillna(0).to_numpy() if dcols else np.zeros((len(var), 1))
+    inten = np.sort(dz, axis=1)[:, -5:].sum(axis=1)
+    inten = inten + var["jawOpen"].fillna(0).to_numpy() if "jawOpen" in var else inten
+    inten = inten + (var["head_move"].fillna(0).to_numpy() / 30.0)
+    if "hand_area" in fdf:
+        inten = inten + fdf["hand_area"].fillna(0).to_numpy() * 4
+    in_n = inten / inten.max() if inten.max() > 0 else inten
+    sh = np.array(sharp)
+    sh_n = sh / sh.max() if sh.max() > 0 else sh
+    good = sc >= 0.5 * pick["score"]
+    if not good.any():
+        k = int(np.argmin([abs(t - pick["t"]) for t, _ in burst]))
+    else:
+        total = np.where(good, 0.5 * sc + 0.6 * in_n + 0.25 * sh_n, -1)
+        k = int(np.argmax(total))
+    return burst[k][0], burst[k][1], feats[k], roi
+
+
+# ── 3) 내보내기 ──────────────────────────────────────────────
+
+def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
+           lib_dir: str) -> list[dict]:
+    picks, base = scoring.select(df, cfg, meta["fps"])
+    print(f"[선택] 후보 {len(picks)}장 → 베스트 프레임 다시 고르는 중…")
+
+    an = Analyzer(models, video_mode=False)
+    hashes: dict[str, list[int]] = {}
+    saved = []
+    vid = vmeta["id"]
+    try:
+        for p in tqdm(sorted(picks, key=lambda x: x["t"]), desc="저장", dynamic_ncols=True):
+            row = df.iloc[p["idx"]]
+            seg = meta["segments"][int(row.get("seg", 0)) if "seg" in row else 0]
+            res = refine(seg, p, row, base.iloc[p["idx"]], cfg, an)
+            if res is None:
+                continue
+            t, frame, feat, roi = res
+            rx, ry, rw, rh = roi
+            cam = frame[ry:ry + rh, rx:rx + rw]
+            box = _face_px(feat, roi) or _face_px(row.to_dict(), roi)
+            key = f"{p['axis']}/{p['category']}"
+            if box:
+                x0, y0, x1, y1 = box
+                fc = cv2.cvtColor(frame[max(0, y0):y1, max(0, x0):x1], cv2.COLOR_RGB2GRAY)
+                if fc.size:
+                    h = dhash(fc)
+                    if any(hamming(h, o) <= cfg["selection"]["dedup_hamming"] for o in hashes.get(key, [])):
+                        continue
+                    hashes.setdefault(key, []).append(h)
+
+            sub = "큰리액션" if p["axis"] == "큰리액션" else os.path.join(p["axis"], p["category"])
+            # 끝 숫자 = 과장도 (이 VOD 안에서 상위 몇 %인지, 99 = 상위 1%)
+            fname = f"{vid}_{fmt_time(t)}_{min(99, int(p['pct'] * 100)):02d}.png"
+            rel = os.path.join(sub, fname)
+            imwrite(os.path.join(lib_dir, rel), cam)
+            rel_full = None
+            if (rw, rh) != (seg["width"], seg["height"]):
+                rel_full = os.path.join("_원본프레임", sub, fname)
+                imwrite(os.path.join(lib_dir, rel_full), frame)
+            saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct")},
+                          "t": round(t, 2), "time": fmt_time(t), "file": rel.replace(os.sep, "/"),
+                          "full_file": rel_full.replace(os.sep, "/") if rel_full else None,
+                          "vod_id": vid, "vod_title": vmeta.get("title"), "vod_url": vmeta.get("url"),
+                          "roi": list(roi)})
+    finally:
+        an.close()
+
+    # 썸넬각: 분류 상관없이 과장도 최상위 컷을 한 폴더에 모아두기
+    n_best = int(cfg["selection"].get("best_of", 0))
+    best, used_t = [], []
+    for e in sorted(saved, key=lambda e: -e["exag"]):
+        if len(best) >= n_best:
+            break
+        if any(abs(e["t"] - u) < 3 for u in used_t):
+            continue
+        used_t.append(e["t"])
+        rel = "썸넬각/" + os.path.basename(e["file"])
+        os.makedirs(os.path.join(lib_dir, "썸넬각"), exist_ok=True)
+        shutil.copyfile(os.path.join(lib_dir, e["file"]), os.path.join(lib_dir, rel))
+        best.append({**e, "axis": "썸넬각", "category": "썸넬각", "file": rel,
+                     "tags": [e["category"]] + [t for t in e["tags"] if t != e["category"]]})
+    return saved + best
+
+
+# ── 전체 실행 ────────────────────────────────────────────────
+
+def library_dir(out_root: str, vmeta: dict, channel_override: str | None) -> str:
+    ch = channel_override or vmeta.get("channel") or "local"
+    return os.path.join(out_root, safe_name(ch, 40))
+
+
+def cache_dir(lib: str, vid: str) -> str:
+    return os.path.join(lib, "_cache", vid)
+
+
+def remove_previous(lib: str, vid: str) -> None:
+    pj = os.path.join(cache_dir(lib, vid), "picks.json")
+    if not os.path.exists(pj):
+        return
+    with open(pj, encoding="utf-8") as f:
+        for p in json.load(f):
+            for k in ("file", "full_file"):
+                if p.get(k):
+                    fp = os.path.join(lib, p[k])
+                    if os.path.exists(fp):
+                        os.remove(fp)
+
+
+def run_one(segments: list[dict], vmeta: dict, cfg: dict, models: dict, out_root: str,
+            channel: str | None, roi_opt, reanalyze: bool) -> str:
+    lib = library_dir(out_root, vmeta, channel)
+    cd = cache_dir(lib, vmeta["id"])
+    os.makedirs(cd, exist_ok=True)
+    feat_p, meta_p = os.path.join(cd, "features.csv.gz"), os.path.join(cd, "meta.json")
+
+    if os.path.exists(feat_p) and os.path.exists(meta_p) and not reanalyze:
+        print("[캐시] 이전 분석 결과를 재사용해요 (--reanalyze 로 무시)")
+        df = pd.read_csv(feat_p)
+        with open(meta_p, encoding="utf-8") as f:
+            meta = json.load(f)["analysis"]
+    else:
+        df, meta = analyze_video(segments, cfg, models, roi_opt)
+        save_cam_preview(meta.pop("_preview", []), os.path.join(cd, "캠인식_확인.png"))
+        df.to_csv(feat_p, index=False, float_format="%.4f")
+        with open(meta_p, "w", encoding="utf-8") as f:
+            json.dump({"video": vmeta, "analysis": meta}, f, ensure_ascii=False, indent=2)
+        print(f"[분석] 얼굴 검출률 {meta['face_rate'] * 100:.0f}%")
+        if meta["face_rate"] < 0.2:
+            print("  ⚠ 얼굴이 거의 안 잡혔어요. 캠이 작거나 가려졌다면 --roi x,y,w,h 로 캠 영역을 직접 지정해보세요.")
+
+    missing = [g["file"] for g in meta["segments"] if not os.path.exists(g["file"])]
+    if missing:
+        raise SystemExit(f"원본 영상이 없어서 저장할 수 없어요: {missing[0]}")
+    remove_previous(lib, vmeta["id"])
+    saved = export(df, meta, vmeta, cfg, models, lib)
+    with open(os.path.join(cd, "picks.json"), "w", encoding="utf-8") as f:
+        json.dump(saved, f, ensure_ascii=False, indent=2)
+    write_gallery(lib)
+    counts = pd.Series([s["category"] for s in saved]).value_counts() if saved else pd.Series(dtype=int)
+    print(f"[완료] {len(saved)}장 저장 → {lib}")
+    for k, v in counts.items():
+        print(f"   {k}: {v}")
+    return lib

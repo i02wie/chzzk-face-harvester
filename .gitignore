@@ -1,0 +1,7 @@
+library/
+models/
+__pycache__/
+*.pyc
+.installed
+*.part
+*.tmp
