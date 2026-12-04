@@ -44,6 +44,9 @@ justify-content:center;z-index:9;gap:12px}
 #note{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#2b2214;color:#ffd27a;
 border:1px solid #5a4520;border-radius:8px;padding:8px 14px;font-size:12px;display:none;z-index:10}
 .hint{color:var(--mut);font-size:12px;margin-top:8px}
+.fz{padding:0 9px 9px;font-size:12px;color:var(--mut);min-height:0}
+.fz a{color:var(--acc);text-decoration:none}.fz .w{color:#ffd27a}.fz .x{color:#ff7070}
+#lb.fin img{background:repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 0/16px 16px}
 """
 
 _JS = """
@@ -85,7 +88,10 @@ document.querySelectorAll('.c').forEach(c=>{
   i.onclick=()=>openLb(c);
 });
 const lb=document.getElementById('lb'),li=lb.querySelector('img');let cur=null;
-function openLb(c){cur=c;li.src=c.querySelector('img').src;lb.classList.add('on');syncLb();}
+let showFin=false;
+function finUrl(c){return c.dataset.done==='1'?'_완성/'+encodeURIComponent(c.dataset.f):null;}
+function openLb(c){cur=c;const fu=finUrl(c);li.src=(showFin&&fu)?fu:c.querySelector('img').src;
+  lb.classList.toggle('fin',!!(showFin&&fu));lb.classList.add('on');syncLb();}
 function syncLb(){if(cur) lb.dataset.v=cur.dataset.v;}
 function step(d){const cs=cards();const i=cs.indexOf(cur);const n=cs[i+d];if(n){openLb(n);n.scrollIntoView({block:'center'});}}
 lb.onclick=e=>{if(e.target===lb||e.target===li) lb.classList.remove('on');};
@@ -95,8 +101,25 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
   else if(e.key==='1'||e.key==='ArrowUp'){e.preventDefault();vote(cur,1);setTimeout(()=>step(1),120);}
   else if(e.key==='2'||e.key==='ArrowDown'){e.preventDefault();vote(cur,-1);setTimeout(()=>step(1),120);}
+  else if(e.key==='3'){showFin=!showFin;openLb(cur);}
 });
-counts();
+function setFin(c,st){
+  const z=c.querySelector('.fz'); if(!z) return;
+  if(!st){ z.innerHTML=''; c.dataset.done='0'; return; }
+  if(st.st==='완성'){
+    c.dataset.done='1';
+    z.innerHTML=`<a href="_완성/${encodeURIComponent(c.dataset.f)}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':'(누끼)'}</a>`
+      +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
+  } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }
+  else { c.dataset.done='0'; z.textContent='✂ 완성본 '+(st.st==='대기'?'대기 중…':'만드는 중…'); }
+}
+async function poll(){
+  if(!saveOK) return;
+  try{const r=await fetch('/api/finish?lib='+encodeURIComponent(LIB)); const d=await r.json();
+    document.querySelectorAll('.c').forEach(c=>setFin(c,d.files[c.dataset.f]));}catch(e){}
+}
+setInterval(poll,2500);
+counts(); poll();
 """
 
 
@@ -106,7 +129,9 @@ def write_gallery(lib: str) -> str:
         with open(pj, encoding="utf-8") as f:
             picks += [p for p in json.load(f) if os.path.exists(os.path.join(lib, p["file"]))]
     from .taste import load_feedback, vote_of
+    from .finish import OUT_DIR, load_info
     fb = load_feedback(lib)
+    finfo = load_info(lib)
     # 취향 점수가 있으면 과장도×취향, 없으면 과장도 순
     picks.sort(key=lambda p: -(p.get("exag", 0) * (0.4 + 1.2 * p["like"] if p.get("like") is not None else 1)))
 
@@ -128,6 +153,9 @@ def write_gallery(lib: str) -> str:
             when = f'<a href="{e(p["vod_url"])}" target="_blank" title="{e(p.get("vod_title") or "")}">{when}</a>'
         top = max(1, 100 - int(p.get("pct", 0) * 100))
         v = vote_of(fb, p["vod_id"], p["t"])
+        fz = ""
+        if p["file"] in finfo and os.path.exists(os.path.join(lib, OUT_DIR, p["file"])):
+            fz = f'<a href="{e(OUT_DIR + "/" + p["file"])}" target="_blank">✂ 완성본 ✓</a>'
         lk = (f' <span class="lk" title="취향 학습: 👍 받을 확률">♥{int(p["like"] * 100)}</span>'
               if p.get("like") is not None else "")
         cards.append(
@@ -135,7 +163,8 @@ def write_gallery(lib: str) -> str:
             f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
-            f'<div class="v"><button class="up" title="좋아요">👍</button><button class="dn" title="별로">👎</button></div></div>')
+            f'<div class="v"><button class="up" title="좋아요">👍</button><button class="dn" title="별로">👎</button></div>'
+            f'<div class="fz">{fz}</div></div>')
 
     name = os.path.basename(os.path.abspath(lib))
     vods = len({p["vod_id"] for p in picks})
@@ -145,10 +174,11 @@ def write_gallery(lib: str) -> str:
            f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span></h1>'
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
-           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 👎</div></header>'
+           f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 👎 · 3 = 완성본(누끼) 보기<br>'
+           f'👍 누른 컷은 자동으로 마이크를 지우고 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로).</div></header>'
            f'<main><div class="g">{"".join(cards)}</div></main>'
            f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">👎 2</b>'
-           f'<span>← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
+           f'<span>3 완성본 · ← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
            f'<script>{_JS}</script></body></html>')
     out = os.path.join(lib, "index.html")
     with open(out, "w", encoding="utf-8") as f:

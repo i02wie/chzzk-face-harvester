@@ -22,6 +22,14 @@ selection:
   big_reactions: 40      # 분류는 안 되지만 과장도 최상위인 순간 수 ('큰리액션' 태그)
   save_full_frame: true  # 같은 컷의 원본 방송 화면 전체(1080 그대로)도 _원본프레임 폴더에 저장
 
+# ── 완성본 (👍 컷 자동 마이크 지우기 + 누끼) ─────────────────
+# 마이크 자리 말고는 원본 픽셀을 절대 바꾸지 않아요 (저장 전에 자동 검사).
+finish:
+  auto: true               # 갤러리에서 👍 누르면 바로 만들기 (false면 메뉴 7번으로만)
+  remove_mic: true
+  remove_earphones: false  # true면 이어폰도 지움
+  cutout_model: birefnet-portrait   # 누끼 모델 (가볍게: birefnet-general-lite)
+
 # ── 과장도 (썸네일 각) ───────────────────────────────────────
 # '데이터상 확실한 표정'보다 '크게 터진 표정·액션'을 우선하기 위한 점수 가중치.
 # 0으로 두면 그 요소는 무시. 예) 손동작 많은 스트리머면 hands를 올리기

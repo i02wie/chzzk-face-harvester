@@ -340,6 +340,11 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
                         continue
                     hashes.append((h, tg))
             cam, crop = _cam_crop(frame, roi, box, cfg)
+            face_n = None
+            if box:
+                cx0, cy0, cw, ch = crop
+                face_n = [round((box[0] - cx0) / cw, 4), round((box[1] - cy0) / ch, 4),
+                          round((box[2] - cx0) / cw, 4), round((box[3] - cy0) / ch, 4)]
 
             # 이름: 과장도_태그_시각_VOD.png  → 이름순 정렬 = 큰 리액션 순
             pct = min(99, int(p["pct"] * 100))
@@ -352,7 +357,7 @@ def export(df: pd.DataFrame, meta: dict, vmeta: dict, cfg: dict, models: dict,
             saved.append({**{k: p[k] for k in ("axis", "category", "score", "tags", "exag", "pct", "like", "feat")},
                           "t": round(t, 2), "time": fmt_time(t), "file": fname, "full_file": rel_full,
                           "vod_id": vid, "vod_title": vmeta.get("title"), "vod_url": vmeta.get("url"),
-                          "roi": crop})
+                          "roi": crop, "face": face_n})
     finally:
         an.close()
     return saved

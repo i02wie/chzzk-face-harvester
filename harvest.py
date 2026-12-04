@@ -222,6 +222,31 @@ def cmd_clean(a):
         cleanup.clean_rembg(a.library, a.rembg_model, a.only, a.full, a.overwrite)
 
 
+def cmd_finish(a):
+    from harvester import finish
+    lib = a.library
+    files = finish.pending(lib) if not a.all else sorted(finish._picks(lib))
+    if not files:
+        print("만들 사진이 없어요. 갤러리에서 👍를 눌러주세요.")
+        return
+    print(f"[완성본] {len(files)}장: 마이크 지우기 + 배경 누끼 (원본 픽셀은 마이크 자리 말고 그대로)")
+    fin = finish.Finisher(os.path.join(HERE, "models"), load_cfg())
+    picks = finish._picks(lib)
+    from tqdm import tqdm
+    warns = []
+    for f in tqdm(files, desc="완성본", unit="장", dynamic_ncols=True,
+                  bar_format="{desc}: {percentage:3.0f}% |{bar}| {n_fmt}/{total_fmt}장 [경과 {elapsed}, 남은 {remaining}]"):
+        try:
+            rep = finish.finish_one(fin, lib, f, picks)
+            if rep.get("warn"):
+                warns.append(f"{f}: {rep['warn']}")
+        except Exception as e:
+            tqdm.write(f"  ✗ {f}: {e}")
+    for w in warns:
+        print("  ⚠", w)
+    print(f"[완료] → {os.path.join(lib, finish.OUT_DIR)}")
+
+
 def cmd_update(a):
     from harvester import updater
     updater.update(HERE, quiet=False)
@@ -247,8 +272,14 @@ def open_gallery(root: str, lib: str) -> None:
     from harvester import server
     from harvester.gallery import write_gallery
     write_gallery(lib)
-    url = server.gallery_url(root, lib)
+    cfg = load_cfg()
+    url = server.gallery_url(root, lib, os.path.join(HERE, "models"), cfg)
     print(f"[갤러리] {url}\n   👍/👎 누르는 동안 이 검은 창은 켜 두세요.")
+    if (cfg.get("finish") or {}).get("auto", True):
+        print("   👍 누른 컷은 이 창에서 자동으로 마이크 지우기 + 누끼가 진행돼요 (_완성 폴더).")
+        n = server.queue_pending(lib)
+        if n:
+            print(f"   예전에 👍 누른 {n}장도 이어서 만들게요.")
     webbrowser.open(url)
 
 
@@ -277,6 +308,7 @@ def menu(parser) -> None:
         print(" 4) 배경 지우기  (rembg / ComfyUI)")
         print(" 5) 갤러리 열기  (👍/👎 평가 → 취향 학습)")
         print(" 6) 결과 폴더 열기")
+        print(" 7) 👍 컷 완성본 한꺼번에 만들기  (마이크 지우기 + 누끼)")
         print(" 0) 끝내기")
         try:
             c = input("번호: ").strip()
@@ -326,6 +358,12 @@ def menu(parser) -> None:
             elif c == "6":
                 os.makedirs(root, exist_ok=True)
                 open_path(root)
+            elif c == "7":
+                lib = _choose_library(root)
+                if lib:
+                    a = parser.parse_args(["finish", lib])
+                    a.func(a)
+                    open_path(os.path.join(lib, "_완성"))
             elif c == "0":
                 return
         except SystemExit as e:
@@ -381,6 +419,11 @@ def build_parser():
     c.add_argument("--full", action="store_true", help="캠 크롭 대신 원본 전체 프레임을 처리")
     c.add_argument("--overwrite", action="store_true")
     c.set_defaults(func=cmd_clean)
+
+    fz = sub.add_parser("finish", help="👍 컷 완성본 만들기 (마이크 지우기 + 누끼)")
+    fz.add_argument("library")
+    fz.add_argument("--all", action="store_true", help="👍 상관없이 전부")
+    fz.set_defaults(func=cmd_finish)
 
     u = sub.add_parser("update", help="새 버전 받기")
     u.set_defaults(func=cmd_update)

@@ -9,9 +9,81 @@ import threading
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import queue
+
 from . import taste
 
 _SERVER: dict = {}
+
+
+class FinishWorker(threading.Thread):
+    """👍 누른 사진을 하나씩 완성본(마이크 지우기 + 누끼)으로 만드는 백그라운드 작업자."""
+
+    def __init__(self, model_dir: str, cfg: dict):
+        super().__init__(daemon=True)
+        self.q: queue.Queue = queue.Queue()
+        self.status: dict = {}          # (lib, file) -> "대기" / "만드는 중" / "실패: …"
+        self.model_dir, self.cfg = model_dir, cfg
+        self.fin = None
+        self.retries: dict = {}
+        self.lock = threading.Lock()
+        self.start()
+
+    def add(self, lib: str, file: str) -> None:
+        with self.lock:
+            if self.status.get((lib, file)) in ("대기", "만드는 중"):
+                return
+            self.status[(lib, file)] = "대기"
+        self.q.put((lib, file))
+
+    def cancel(self, lib: str, file: str) -> None:
+        from . import finish
+        with self.lock:
+            self.status.pop((lib, file), None)
+        finish.remove_output(lib, file)
+
+    def run(self):
+        from . import finish
+        while True:
+            lib, file = self.q.get()
+            with self.lock:
+                if self.status.get((lib, file)) != "대기":
+                    continue                      # 그 사이 👍 취소됨
+                self.status[(lib, file)] = "만드는 중"
+            try:
+                if self.fin is None:
+                    print("\n[완성본] 👍 컷 자동 처리 준비 중… (처음 한 번은 AI 도구·모델 설치로 오래 걸려요)")
+                    self.fin = finish.Finisher(self.model_dir, self.cfg)
+                rep = finish.finish_one(self.fin, lib, file)
+                msg = "마이크 지움 + 누끼" if rep["mic"] else "누끼 (마이크 못 찾음)"
+                print(f"[완성본] ✓ {file} — {msg}" + (f"  ⚠ {rep['warn']}" if rep.get("warn") else ""))
+                with self.lock:
+                    self.status.pop((lib, file), None)
+            except Exception as e:
+                tries = self.retries.get((lib, file), 0)
+                if tries < 1:                         # 한 번은 자동으로 다시
+                    self.retries[(lib, file)] = tries + 1
+                    print(f"[완성본] {file}: 문제가 생겨 다시 시도할게요 ({e})")
+                    with self.lock:
+                        self.status[(lib, file)] = "대기"
+                    self.q.put((lib, file))
+                    continue
+                print(f"[완성본] ✗ {file}: {e}")
+                with self.lock:
+                    self.status[(lib, file)] = f"실패: {e}"
+
+    def state(self, lib: str) -> dict:
+        from . import finish
+        out = {}
+        info = finish.load_info(lib)
+        for f, rep in info.items():
+            if os.path.exists(os.path.join(lib, finish.OUT_DIR, f)):
+                out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn")}
+        with self.lock:
+            for (l, f), st in self.status.items():
+                if l == lib:
+                    out[f] = {"st": st}
+        return out
 
 
 class _Handler(SimpleHTTPRequestHandler):
@@ -21,6 +93,23 @@ class _Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/api/finish":
+            lib = urllib.parse.parse_qs(u.query).get("lib", [""])[0]
+            root = self.directory
+            w = _SERVER.get("worker")
+            ok = lib and "/" not in lib and os.sep not in lib and os.path.isdir(os.path.join(root, lib, "_cache"))
+            data = {"auto": w is not None, "files": w.state(os.path.join(root, lib)) if (w and ok) else {}}
+            out = json.dumps(data, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        super().do_GET()
 
     def do_POST(self):
         if urllib.parse.urlparse(self.path).path != "/api/vote":
@@ -39,6 +128,12 @@ class _Handler(SimpleHTTPRequestHandler):
             res = taste.save_vote(os.path.join(root, lib), file, vote)
             if res is None:
                 raise ValueError("사진을 찾지 못함")
+            w = _SERVER.get("worker")
+            if w is not None:
+                if vote > 0:
+                    w.add(os.path.join(root, lib), file)
+                else:
+                    w.cancel(os.path.join(root, lib), file)
             out = json.dumps(res).encode()
             self.send_response(200)
         except Exception as e:
@@ -50,9 +145,12 @@ class _Handler(SimpleHTTPRequestHandler):
         self.wfile.write(out)
 
 
-def start(root: str) -> str:
-    """root(library 폴더)를 서비스하는 서버를 한 번만 띄우고 주소를 돌려줌."""
+def start(root: str, model_dir: str | None = None, cfg: dict | None = None) -> str:
+    """root(library 폴더)를 서비스하는 서버를 한 번만 띄우고 주소를 돌려줌.
+    model_dir·cfg를 주고 설정의 finish.auto가 켜져 있으면 👍 자동 완성본 작업자도 띄움."""
     root = os.path.abspath(root)
+    if model_dir and cfg is not None and (cfg.get("finish") or {}).get("auto", True) and not _SERVER.get("worker"):
+        _SERVER["worker"] = FinishWorker(model_dir, cfg)
     if _SERVER.get("root") == root:
         return _SERVER["url"]
     os.makedirs(root, exist_ok=True)
@@ -63,6 +161,18 @@ def start(root: str) -> str:
     return _SERVER["url"]
 
 
-def gallery_url(root: str, lib: str) -> str:
-    base = start(root)
+def queue_pending(lib: str) -> int:
+    """👍 받았는데 완성본이 없는 사진을 작업자에 넣음."""
+    from . import finish
+    w = _SERVER.get("worker")
+    if not w:
+        return 0
+    files = finish.pending(lib)
+    for f in files:
+        w.add(os.path.abspath(lib), f)
+    return len(files)
+
+
+def gallery_url(root: str, lib: str, model_dir: str | None = None, cfg: dict | None = None) -> str:
+    base = start(root, model_dir, cfg)
     return f"{base}/{urllib.parse.quote(os.path.basename(os.path.abspath(lib)))}/index.html"
