@@ -16,6 +16,20 @@ from . import taste
 _SERVER: dict = {}
 
 
+def finished_on_disk(lib: str) -> dict:
+    """_완성 폴더에 실제로 있는 완성본 (작업자 유무와 상관없이)."""
+    from . import finish
+    out = {}
+    d = os.path.join(lib, finish.OUT_DIR)
+    info = finish.load_info(lib)
+    if os.path.isdir(d):
+        for f in os.listdir(d):
+            if f.lower().endswith(".png"):
+                rep = info.get(f, {})
+                out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn")}
+    return out
+
+
 class FinishWorker(threading.Thread):
     """👍 누른 사진을 하나씩 완성본(마이크 지우기 + 누끼)으로 만드는 백그라운드 작업자."""
 
@@ -73,12 +87,7 @@ class FinishWorker(threading.Thread):
                     self.status[(lib, file)] = f"실패: {e}"
 
     def state(self, lib: str) -> dict:
-        from . import finish
-        out = {}
-        info = finish.load_info(lib)
-        for f, rep in info.items():
-            if os.path.exists(os.path.join(lib, finish.OUT_DIR, f)):
-                out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn")}
+        out = finished_on_disk(lib)
         with self.lock:
             for (l, f), st in self.status.items():
                 if l == lib:
@@ -101,7 +110,10 @@ class _Handler(SimpleHTTPRequestHandler):
             root = self.directory
             w = _SERVER.get("worker")
             ok = lib and "/" not in lib and os.sep not in lib and os.path.isdir(os.path.join(root, lib, "_cache"))
-            data = {"auto": w is not None, "files": w.state(os.path.join(root, lib)) if (w and ok) else {}}
+            files = {}
+            if ok:
+                files = w.state(os.path.join(root, lib)) if w else finished_on_disk(os.path.join(root, lib))
+            data = {"auto": w is not None, "files": files}
             out = json.dumps(data, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -111,7 +123,41 @@ class _Handler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def _zip(self):
+        """보이는 완성본들을 zip 하나로 (PNG라 압축 없이 묶기만)."""
+        import io
+        import zipfile
+        from . import finish
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n) or b"{}")
+        lib = str(body.get("lib", ""))
+        root = self.directory
+        if not lib or "/" in lib or os.sep in lib or not os.path.isdir(os.path.join(root, lib, "_cache")):
+            self.send_error(400)
+            return
+        out_dir = os.path.join(root, lib, finish.OUT_DIR)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+            for f in body.get("files", []):
+                f = str(f)
+                if "/" in f or "\\" in f or f.startswith("."):
+                    continue
+                fp = os.path.join(out_dir, f)
+                if os.path.isfile(fp):
+                    z.write(fp, arcname=f)
+        data = buf.getvalue()
+        name = urllib.parse.quote(f"{lib}_완성본.zip")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f"attachment; filename=\"wansung.zip\"; filename*=UTF-8''{name}")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
+        if urllib.parse.urlparse(self.path).path == "/api/zip":
+            self._zip()
+            return
         if urllib.parse.urlparse(self.path).path != "/api/vote":
             self.send_error(404)
             return

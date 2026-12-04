@@ -49,24 +49,73 @@ border:1px solid #5a4520;border-radius:8px;padding:8px 14px;font-size:12px;displ
 .fz{padding:0 9px 9px;font-size:12px;color:var(--mut);min-height:0}
 .fz a{color:var(--acc);text-decoration:none}.fz .w{color:#ffd27a}.fz .x{color:#ff7070}
 #lb.fin img{background:repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 0/16px 16px}
+.tabs{display:flex;gap:8px;align-items:center;margin:0 0 10px}
+.tabs button{background:transparent;color:var(--mut);border:1px solid var(--line);border-radius:8px;
+padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
+.tabs button.on{color:var(--bg);background:var(--acc);border-color:var(--acc);font-weight:600}
+.tabs .zip{margin-left:auto;color:var(--acc);border-color:var(--acc);display:none}
+body.finview .tabs .zip{display:inline-block}
+body.finview .c .im{background:repeating-conic-gradient(#3a3b40 0 25%,#2a2b30 0 50%) 0 0/18px 18px}
+body.finview .v,body.finview .lk{display:none}
+.fz a.dl{margin-left:8px;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:1px 7px}
+.fz a.dl:hover{border-color:var(--acc);color:var(--acc)}
+.empty{color:var(--mut);padding:40px 0;text-align:center;display:none}
+body.finview.none .empty{display:block}
 """
 
 _JS = """
 const LIB=document.body.dataset.lib;
 const cards=()=>[...document.querySelectorAll('.c')].filter(c=>c.style.display!=='none');
 const btns=[...document.querySelectorAll('.f button')];
+let chip=null, view='all';
+function chipOk(c){
+  const k=chip; if(!k) return true;
+  if(k==='__up') return c.dataset.v==='1'; if(k==='__dn') return c.dataset.v==='-1';
+  if(k==='__md') return c.dataset.v==='0.5'; if(k==='__none') return c.dataset.v==='0';
+  return c.dataset.t.split('|').includes(k);
+}
+function apply(){
+  const fin=view==='fin';
+  document.body.classList.toggle('finview',fin);
+  let n=0;
+  document.querySelectorAll('.c').forEach(c=>{
+    const done=c.dataset.done==='1';
+    const show=chipOk(c)&&(!fin||done);
+    c.style.display=show?'':'none';
+    const img=c.querySelector('img'); const want=(fin&&done)?finUrl(c):c.dataset.f;
+    if(img.getAttribute('src')!==want) img.setAttribute('src',want);
+    if(show&&fin) n++;
+  });
+  const all=[...document.querySelectorAll('.c')].filter(c=>c.dataset.done==='1').length;
+  document.getElementById('tabfin').textContent=`✂ 완성본 ${all}`;
+  document.getElementById('zipbtn').textContent=`⬇ 보이는 ${n}장 한꺼번에 받기 (zip)`;
+  document.body.classList.toggle('none',fin&&n===0);
+}
 btns.forEach(b=>b.onclick=()=>{
   const on=!b.classList.contains('on'); btns.forEach(x=>x.classList.remove('on'));
   if(on) b.classList.add('on');
-  const k=on?b.dataset.k:null;
-  document.querySelectorAll('.c').forEach(c=>{
-    let show=!k;
-    if(k==='__up') show=c.dataset.v==='1'; else if(k==='__dn') show=c.dataset.v==='-1';
-    else if(k==='__md') show=c.dataset.v==='0.5';
-    else if(k==='__none') show=c.dataset.v==='0'; else if(k) show=c.dataset.t.split('|').includes(k);
-    c.style.display=show?'':'none';
-  });
+  chip=on?b.dataset.k:null; apply();
 });
+document.querySelectorAll('.tabs [data-view]').forEach(b=>b.onclick=()=>{
+  view=b.dataset.view;
+  document.querySelectorAll('.tabs [data-view]').forEach(x=>x.classList.toggle('on',x===b));
+  apply();
+});
+async function zipVisible(){
+  const files=[...document.querySelectorAll('.c')].filter(c=>c.style.display!=='none'&&c.dataset.done==='1').map(c=>c.dataset.f);
+  if(!files.length) return;
+  if(!saveOK){note('한꺼번에 받기는 실행.bat → 5) 갤러리 열기 로 열었을 때 돼요');return;}
+  const b=document.getElementById('zipbtn'); const old=b.textContent; b.textContent='⬇ 묶는 중…';
+  try{
+    const r=await fetch('/api/zip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lib:LIB,files})});
+    if(!r.ok) throw 0;
+    const blob=await r.blob(); const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob); a.download=`${LIB}_완성본_${files.length}장.zip`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+  }catch(e){note('묶어서 받기 실패 — 프로그램 창이 켜져 있는지 확인해주세요');}
+  b.textContent=old;
+}
+document.getElementById('zipbtn').onclick=zipVisible;
 let saveOK=location.protocol.startsWith('http');
 function note(m){const n=document.getElementById('note');n.textContent=m;n.style.display='block';}
 if(!saveOK) note('평가를 저장하려면 실행.bat → 5) 갤러리 열기 로 열어주세요 (지금은 파일로 열려 있어서 저장이 안 돼요)');
@@ -114,7 +163,9 @@ function setFin(c,st){
   if(!st){ z.innerHTML=''; c.dataset.done='0'; return; }
   if(st.st==='완성'){
     c.dataset.done='1';
-    z.innerHTML=`<a href="_완성/${encodeURIComponent(c.dataset.f)}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':''}</a>`
+    const u='_완성/'+encodeURIComponent(c.dataset.f);
+    z.innerHTML=`<a href="${u}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':''}</a>`
+      +`<a class="dl" href="${u}" download="${c.dataset.f}" title="이 완성본 받기">⬇ 받기</a>`
       +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
   } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }
   else { c.dataset.done='0'; z.textContent='✂ 완성본 '+(st.st==='대기'?'대기 중…':'만드는 중…'); }
@@ -122,10 +173,10 @@ function setFin(c,st){
 async function poll(){
   if(!saveOK) return;
   try{const r=await fetch('/api/finish?lib='+encodeURIComponent(LIB)); const d=await r.json();
-    document.querySelectorAll('.c').forEach(c=>setFin(c,d.files[c.dataset.f]));}catch(e){}
+    document.querySelectorAll('.c').forEach(c=>setFin(c,d.files[c.dataset.f])); apply();}catch(e){}
 }
 setInterval(poll,2500);
-counts(); poll();
+counts(); apply(); poll();
 """
 
 
@@ -161,13 +212,16 @@ def write_gallery(lib: str) -> str:
         top = max(1, 100 - int(p.get("pct", 0) * 100))
         v = vote_of(fb, p["vod_id"], p["t"])
         v = 1 if v >= 0.75 else (-1 if v < 0 else (0.5 if v > 0 else 0))
-        fz = ""
-        if p["file"] in finfo and os.path.exists(os.path.join(lib, OUT_DIR, p["file"])):
-            fz = f'<a href="{e(OUT_DIR + "/" + p["file"])}" target="_blank">✂ 완성본 ✓</a>'
+        fz, done = "", 0
+        if os.path.exists(os.path.join(lib, OUT_DIR, p["file"])):
+            u = e(OUT_DIR + "/" + p["file"])
+            fz = (f'<a href="{u}" target="_blank">✂ 완성본 ✓</a>'
+                  f'<a class="dl" href="{u}" download="{e(p["file"])}" title="이 완성본 받기">⬇ 받기</a>')
+            done = 1
         lk = (f' <span class="lk" title="취향 학습: 👍 받을 확률">♥{int(p["like"] * 100)}</span>'
               if p.get("like") is not None else "")
         cards.append(
-            f'<div class="c" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}"><div class="im">'
+            f'<div class="c" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
             f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
@@ -182,12 +236,16 @@ def write_gallery(lib: str) -> str:
            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
            f'<title>{e(name)} 표정 라이브러리</title><style>{_CSS}</style></head><body data-lib="{e(name)}">'
            f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span></h1>'
+           f'<div class="tabs"><button class="on" data-view="all">전체</button>'
+           f'<button id="tabfin" data-view="fin">✂ 완성본</button>'
+           f'<button class="zip" id="zipbtn">⬇ 한꺼번에 받기 (zip)</button></div>'
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
            f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎 · F = 완성본(누끼) 보기<br>'
            f'👍 누른 컷은 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
            f'🤷 애매는 남겨두기만 하고, 취향 학습엔 "좋지도 싫지도 않음"으로 반영돼요.</div></header>'
-           f'<main><div class="g">{"".join(cards)}</div></main>'
+           f'<main><div class="g">{"".join(cards)}</div>'
+           f'<div class="empty">아직 완성본이 없어요. 전체 탭에서 마음에 드는 컷에 👍를 누르면 누끼가 만들어져요.</div></main>'
            f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'
            f'<span>F 완성본 · ← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
            f'<script>{_JS}</script></body></html>')
