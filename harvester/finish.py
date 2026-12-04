@@ -18,12 +18,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import urllib.request
 
 import cv2
 import numpy as np
 
 OUT_DIR = "_완성"
+RAW_DIR = os.path.join("_cache", "누끼원본")      # 자르기 전 누끼 전체 (다시 자르기·원본으로 되돌리기용)
+_INFO_LOCK = threading.RLock()
 ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 URLS = {
     "yoloe-11l-seg.pt": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yoloe-11l-seg.pt",
@@ -384,9 +387,15 @@ def finish_one(fin: Finisher, lib: str, file: str, all_picks: dict[str, dict] | 
         ov = max(0, min(b[2], fx1) - max(b[0], fx0)) * max(0, min(b[3], fy1) - max(b[1], fy0))
         if ov > 0.18 * (fx1 - fx0) * (fy1 - fy0):
             rep["warn"] = "마이크가 얼굴(입·턱)을 가려서 그 부분은 AI가 새로 그렸어요 — 확인 필요"
-    _write_png(os.path.join(lib, OUT_DIR, file), rgba)
+    _write_png(raw_path(lib, file), rgba)
+    prev = load_info(lib).get(file, {})
+    for k in ("mode", "crop"):                    # 직접 고른 크롭·원본 유지 설정은 유지
+        if k in prev:
+            rep[k] = prev[k]
+    rep["raw"] = True
     save_info(lib, file, rep)
-    return rep
+    render(lib, file)
+    return load_info(lib).get(file, rep)
 
 
 def _info_path(lib: str) -> str:
@@ -402,22 +411,187 @@ def load_info(lib: str) -> dict:
 
 
 def save_info(lib: str, file: str, rep: dict | None) -> None:
-    info = load_info(lib)
-    if rep is None:
-        info.pop(file, None)
-    else:
-        info[file] = rep
-    os.makedirs(os.path.dirname(_info_path(lib)), exist_ok=True)
-    with open(_info_path(lib) + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(info, f, ensure_ascii=False)
-    os.replace(_info_path(lib) + ".tmp", _info_path(lib))
+    with _INFO_LOCK:
+        info = load_info(lib)
+        if rep is None:
+            info.pop(file, None)
+        else:
+            info[file] = rep
+        os.makedirs(os.path.dirname(_info_path(lib)), exist_ok=True)
+        with open(_info_path(lib) + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False)
+        os.replace(_info_path(lib) + ".tmp", _info_path(lib))
+
+
+def update_info(lib: str, file: str, **kw) -> dict:
+    """일부 항목만 바꾸기. 값이 None이면 그 항목을 지움."""
+    with _INFO_LOCK:
+        rep = dict(load_info(lib).get(file, {}))
+        for k, v in kw.items():
+            if v is None:
+                rep.pop(k, None)
+            else:
+                rep[k] = v
+        save_info(lib, file, rep)
+        return rep
 
 
 def remove_output(lib: str, file: str) -> None:
-    p = os.path.join(lib, OUT_DIR, file)
-    if os.path.exists(p):
-        os.remove(p)
+    for p in (os.path.join(lib, OUT_DIR, file), raw_path(lib, file)):
+        if os.path.exists(p):
+            os.remove(p)
     save_info(lib, file, None)
+
+
+# ── 완성본 자르기 / 원본 유지 ────────────────────────────────
+# _cache/누끼원본/<파일> 에 자르기 전 누끼 전체를 두고, _완성/<파일> 은 거기서 만들어냄.
+#   mode "cut"  : 누끼 (기본)      mode "orig" : 누끼가 잘 안 따져서 원본 그대로
+#   crop 없음   : 사람에 맞춰 자동으로 자름     crop [x0,y0,x1,y1] (0~1) : 직접 고른 영역
+# 어떤 경우에도 색(픽셀)은 바꾸지 않음 — 자르기와 투명도만.
+
+def raw_path(lib: str, file: str) -> str:
+    return os.path.join(lib, RAW_DIR, file)
+
+
+def _imread_any(path: str) -> np.ndarray | None:
+    try:
+        return cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+    except Exception:
+        return None
+
+
+def _imwrite_any(path: str, img: np.ndarray) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("PNG 저장 실패")
+    with open(path + ".tmp", "wb") as f:
+        f.write(buf.tobytes())
+    os.replace(path + ".tmp", path)
+
+
+def ensure_raw(lib: str, file: str) -> bool:
+    """예전 버전이 만든 완성본(자르기 전 누끼 전체)을 누끼원본 폴더로 옮겨둠."""
+    if os.path.exists(raw_path(lib, file)):
+        return True
+    out = os.path.join(lib, OUT_DIR, file)
+    if not os.path.exists(out):
+        return False
+    if load_info(lib).get(file, {}).get("raw"):
+        return False                              # 이미 잘린 완성본인데 누끼원본이 없어짐
+    a, o = _imread_any(out), _imread_any(os.path.join(lib, file))
+    if a is None or o is None or a.shape[:2] != o.shape[:2] or a.ndim != 3 or a.shape[2] != 4:
+        return False
+    os.makedirs(os.path.dirname(raw_path(lib, file)), exist_ok=True)
+    import shutil
+    shutil.copyfile(out, raw_path(lib, file))
+    update_info(lib, file, raw=True)
+    return True
+
+
+def clean_alpha(alpha: np.ndarray, face=None) -> np.ndarray:
+    """사람 덩어리와 떨어져 있는 자잘한 조각(채팅 글자, 게임 캐릭터 조각 등)의 투명도를 0으로."""
+    h, w = alpha.shape
+    m = (alpha > 128).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n <= 2:
+        return alpha
+    areas = st[1:, cv2.CC_STAT_AREA]
+    main = 1 + int(np.argmax(areas))
+    if face:
+        fx0, fy0, fx1, fy1 = (int(max(0, face[0]) * w), int(max(0, face[1]) * h),
+                              int(min(1, face[2]) * w), int(min(1, face[3]) * h))
+        if fx1 > fx0 and fy1 > fy0:
+            ov = np.bincount(lab[fy0:fy1, fx0:fx1].ravel(), minlength=n)
+            ov[0] = 0
+            if ov.max() > 0.2 * (fx1 - fx0) * (fy1 - fy0):
+                main = int(np.argmax(ov))
+    x, y, bw, bh, a_main = st[main]
+    # 사람 덩어리까지 거리 (사람 폭 기준)
+    dist = cv2.distanceTransform((lab != main).astype(np.uint8), cv2.DIST_L2, 3)
+    gaps = np.full(n, np.inf, np.float32)
+    np.minimum.at(gaps, lab.ravel(), dist.ravel())
+    keep = np.zeros(n, bool)
+    keep[main] = True
+    for i in range(1, n):
+        if i == main:
+            continue
+        cx, cy, cw, ch, ca = st[i]
+        if cy >= y + bh:                          # 사람보다 완전히 아래 (채팅, 다른 캐릭터)
+            continue
+        gap = float(gaps[i]) / max(1, bw)
+        big_near = ca >= 0.06 * a_main and gap <= 0.10   # 들어 올린 손·팔
+        touching = gap <= 0.015                           # 머리카락 끝 같은 붙은 조각
+        keep[i] = big_near or touching
+    km = keep[lab].astype(np.uint8)
+    km = cv2.dilate(km, np.ones((7, 7), np.uint8))    # 머리카락 등 반투명 가장자리는 살림
+    return (alpha * km).astype(np.uint8)
+
+
+def auto_box(alpha: np.ndarray) -> list[float]:
+    h, w = alpha.shape
+    ys, xs = np.nonzero(alpha > 24)
+    if len(xs) == 0:
+        return [0.0, 0.0, 1.0, 1.0]
+    pad = int(0.03 * max(h, w)) + 2
+    x0, x1 = max(0, xs.min() - pad), min(w, xs.max() + 1 + pad)
+    y0, y1 = max(0, ys.min() - pad), min(h, ys.max() + 1 + pad)
+    return [x0 / w, y0 / h, x1 / w, y1 / h]
+
+
+def _cut(img: np.ndarray, box) -> np.ndarray:
+    h, w = img.shape[:2]
+    x0, y0 = int(round(box[0] * w)), int(round(box[1] * h))
+    x1, y1 = int(round(box[2] * w)), int(round(box[3] * h))
+    x0, y0 = min(max(0, x0), w - 1), min(max(0, y0), h - 1)
+    x1, y1 = max(x0 + 1, min(w, x1)), max(y0 + 1, min(h, y1))
+    return img[y0:y1, x0:x1]
+
+
+def render(lib: str, file: str) -> dict:
+    """설정(mode·crop)대로 _완성/<파일> 다시 만들기."""
+    ensure_raw(lib, file)
+    rep = load_info(lib).get(file, {})
+    mode, crop = rep.get("mode", "cut"), rep.get("crop")
+    out = os.path.join(lib, OUT_DIR, file)
+    if mode == "orig":
+        img = _imread_any(os.path.join(lib, file))
+        if img is None:
+            raise RuntimeError("원본 사진을 읽지 못함")
+        box = crop or [0.0, 0.0, 1.0, 1.0]
+        _imwrite_any(out, _cut(img, box))
+    else:
+        raw = _imread_any(raw_path(lib, file))
+        if raw is None or raw.ndim != 3 or raw.shape[2] != 4:
+            raise RuntimeError("누끼 원본이 없어요 — 👍를 다시 눌러 새로 만들어주세요")
+        pick = _picks(lib).get(file, {})
+        rgba = raw.copy()
+        rgba[..., 3] = clean_alpha(raw[..., 3], pick.get("face"))
+        box = crop or auto_box(rgba[..., 3])
+        _imwrite_any(out, _cut(rgba, box))
+    return update_info(lib, file, box=[round(v, 5) for v in box])
+
+
+def migrate_outputs(lib: str, verbose: bool = True) -> int:
+    """예전 버전 완성본들을 새 방식(누끼원본 보관 + 자동 자르기)으로 한 번 바꿔줌."""
+    d = os.path.join(lib, OUT_DIR)
+    if not os.path.isdir(d):
+        return 0
+    info = load_info(lib)
+    todo = [f for f in os.listdir(d) if f.lower().endswith(".png") and "box" not in info.get(f, {})]
+    done = 0
+    for i, f in enumerate(todo):
+        try:
+            if ensure_raw(lib, f):
+                render(lib, f)
+                done += 1
+        except Exception as e:
+            print(f"[완성본] {f} 자동 자르기 건너뜀: {e}")
+        if verbose and (i + 1) % 25 == 0:
+            print(f"[완성본] 사람에 맞춰 다시 자르는 중… {i + 1}/{len(todo)}")
+    if verbose and done:
+        print(f"[완성본] 완성본 {done}장을 사람에 맞춰 다시 잘랐어요 (자르기 전 누끼는 _cache/누끼원본 에 보관)")
+    return done
 
 
 def pending(lib: str, cfg: dict | None = None) -> list[str]:
@@ -434,6 +608,8 @@ def pending(lib: str, cfg: dict | None = None) -> list[str]:
         exists = os.path.exists(os.path.join(lib, OUT_DIR, file))
         rep = info.get(file, {})
         made_with_mic = bool(rep.get("mic_on", rep.get("mic", False)))
+        if rep.get("mode") == "orig" and exists:
+            continue                              # '원본 유지'로 정한 사진은 다시 만들지 않음
         if not exists or (cfg is not None and made_with_mic != mic_now):
             out.append(file)
     return sorted(out)

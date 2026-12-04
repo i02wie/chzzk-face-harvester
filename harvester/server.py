@@ -26,7 +26,13 @@ def finished_on_disk(lib: str) -> dict:
         for f in os.listdir(d):
             if f.lower().endswith(".png"):
                 rep = info.get(f, {})
-                out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn")}
+                try:
+                    ver = int(os.path.getmtime(os.path.join(d, f)) * 1000)
+                except OSError:
+                    continue
+                out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn"),
+                          "mode": rep.get("mode", "cut"), "box": rep.get("box"), "manual": "crop" in rep,
+                          "ver": ver, "raw": os.path.exists(finish.raw_path(lib, f))}
     return out
 
 
@@ -185,7 +191,53 @@ class _Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out)
 
+    def _fin_edit(self):
+        """완성본 고치기: 원본으로 두기 / 누끼로 되돌리기 / 직접 자르기 / 자동 자르기."""
+        from . import finish
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            root = self.directory
+            lib, file = str(body["lib"]), str(body["file"])
+            if (os.sep in lib or "/" in lib or lib.startswith(".") or "/" in file or "\\" in file
+                    or file.startswith(".") or not os.path.isdir(os.path.join(root, lib, "_cache"))):
+                raise ValueError("잘못된 요청")
+            libp = os.path.join(root, lib)
+            if not os.path.exists(os.path.join(libp, finish.OUT_DIR, file)):
+                raise ValueError("완성본이 없어요")
+            kw = {}
+            if "mode" in body:
+                if body["mode"] not in ("cut", "orig"):
+                    raise ValueError("잘못된 요청")
+                kw["mode"] = body["mode"]
+                kw["crop"] = None                 # 모드를 바꾸면 자르기는 자동으로 (원본은 전체)
+            if "crop" in body:
+                c = body["crop"]
+                if c == "auto":
+                    kw["crop"] = None
+                else:
+                    c = [float(v) for v in c]
+                    if len(c) != 4 or not (0 <= c[0] < c[2] <= 1 and 0 <= c[1] < c[3] <= 1):
+                        raise ValueError("자를 영역이 이상해요")
+                    kw["crop"] = [round(v, 5) for v in c]
+            if kw.get("mode") == "cut" and not finish.ensure_raw(libp, file):
+                raise ValueError("누끼 원본이 없어요 — 👍를 껐다 다시 눌러 새로 만들어주세요")
+            finish.update_info(libp, file, **kw)
+            finish.render(libp, file)
+            out = json.dumps({"ok": True, "st": finished_on_disk(libp).get(file)}, ensure_ascii=False).encode()
+            self.send_response(200)
+        except Exception as e:
+            out = json.dumps({"error": str(e)}, ensure_ascii=False).encode()
+            self.send_response(400)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):
+        if urllib.parse.urlparse(self.path).path == "/api/fin_edit":
+            self._fin_edit()
+            return
         if urllib.parse.urlparse(self.path).path == "/api/zip":
             self._zip()
             return

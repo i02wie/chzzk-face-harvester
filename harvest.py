@@ -295,6 +295,10 @@ def open_gallery(root: str, lib: str) -> None:
     write_gallery(lib)
     cfg = load_cfg()
     url = server.gallery_url(root, lib, os.path.join(HERE, "models"), cfg)
+    # 예전에 만든 완성본은 사람에 맞춰 한 번 다시 자르기 (뒤에서 조용히)
+    import threading
+    from harvester import finish
+    threading.Thread(target=finish.migrate_outputs, args=(lib,), daemon=True).start()
     print(f"[갤러리] {url}\n   👍/👎 누르는 동안 이 검은 창은 켜 두세요.")
     if (cfg.get("finish") or {}).get("auto", True):
         print("   👍 누른 컷은 이 창에서 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요.")

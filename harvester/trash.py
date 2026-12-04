@@ -55,6 +55,7 @@ def remove_picks(lib: str, match) -> int:
                 _move(lib, p.get("file"))
                 _move(lib, p.get("full_file"))
                 _move(lib, f"{OUT_DIR}/{p['file']}")
+                _move(lib, f"_cache/누끼원본/{p['file']}")
                 save_info(lib, p["file"], None)
                 removed.append({"vod_id": p["vod_id"], "t": p["t"], "file": p["file"], "source": p.get("source")})
             else:

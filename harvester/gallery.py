@@ -49,6 +49,20 @@ border:1px solid #5a4520;border-radius:8px;padding:8px 14px;font-size:12px;displ
 .fz{padding:0 9px 9px;font-size:12px;color:var(--mut);min-height:0}
 .fz a{color:var(--acc);text-decoration:none}.fz .w{color:#ffd27a}.fz .x{color:#ff7070}
 #lb.fin img{background:repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 0/16px 16px}
+#lb.fin.orig img{background:none}
+#lbw{position:relative;display:inline-block;line-height:0;user-select:none}
+#lb.cropping img{cursor:crosshair;max-height:76vh}
+#crop{position:absolute;border:2px solid var(--acc);box-shadow:0 0 0 9999px rgba(0,0,0,.55);display:none;cursor:move}
+#lb.cropping #crop{display:block}
+#crop i{position:absolute;width:12px;height:12px;background:var(--acc);border-radius:2px}
+#crop .nw{left:-7px;top:-7px}#crop .ne{right:-7px;top:-7px}#crop .sw{left:-7px;bottom:-7px}#crop .se{right:-7px;bottom:-7px}
+#lb .ed{display:none;gap:8px;align-items:center;font-size:13px;color:var(--mut)}
+#lb.fin:not(.cropping) .ed.edf,#lb.cropping .ed.edc{display:flex}
+#lb.cropping .bar{display:none}
+#lb .ed button{background:transparent;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:5px 11px;
+font-size:13px;cursor:pointer}#lb .ed button:hover{border-color:var(--acc);color:var(--acc)}
+#lb .ed button.pri{background:var(--acc);color:var(--bg);border-color:var(--acc);font-weight:600}
+#lb .ed button:disabled{opacity:.4;cursor:default}
 .tabs{display:flex;gap:8px;align-items:center;margin:0 0 10px}
 .tabs button{background:transparent;color:var(--mut);border:1px solid var(--line);border-radius:8px;
 padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
@@ -177,18 +191,24 @@ document.querySelectorAll('.c').forEach(c=>{
   c.querySelector('.md').onclick=()=>vote(c,0.5);
   const i=c.querySelector('img');
   i.onload=()=>{const p=c.querySelector('.px'); if(p) p.textContent=i.naturalWidth+'×'+i.naturalHeight+' px (원본 해상도 그대로)';};
-  i.onclick=()=>openLb(c);
+  i.onclick=()=>{ if(view==='fin') showFin=true; openLb(c); };
 });
 const lb=document.getElementById('lb'),li=lb.querySelector('img');let cur=null;
 let showFin=false;
-function finUrl(c){return c.dataset.done==='1'?'_완성/'+encodeURIComponent(c.dataset.f):null;}
-function openLb(c){cur=c;const fu=finUrl(c);li.src=(showFin&&fu)?fu:c.querySelector('img').src;
-  lb.classList.toggle('fin',!!(showFin&&fu));lb.classList.add('on');syncLb();}
+function finUrl(c){return c.dataset.done==='1'?'_완성/'+encodeURIComponent(c.dataset.f)+'?v='+(c.dataset.ver||0):null;}
+function openLb(c){if(cropping) endCrop();cur=c;const fu=finUrl(c);li.src=(showFin&&fu)?fu:c.dataset.f;
+  lb.classList.toggle('fin',!!(showFin&&fu));lb.classList.toggle('orig',c.dataset.mode==='orig');
+  lb.classList.add('on');syncLb();edSync();}
 function syncLb(){if(cur) lb.dataset.v=cur.dataset.v;}
 function step(d){const cs=cards();const i=cs.indexOf(cur);const n=cs[i+d];if(n){openLb(n);n.scrollIntoView({block:'center'});}}
-lb.onclick=e=>{if(e.target===lb||e.target===li) lb.classList.remove('on');};
+lb.onclick=e=>{if(cropping) return; if(e.target===lb||e.target===li) lb.classList.remove('on');};
 document.addEventListener('keydown',e=>{
   if(!lb.classList.contains('on')) return;
+  if(cropping){ if(e.key==='Enter'){e.preventDefault();saveCrop();} else if(e.key==='Escape'){e.preventDefault();endCrop();openLb(cur);} return; }
+  if(lb.classList.contains('fin')){
+    if(e.key==='c'||e.key==='C'||e.key==='ㅊ'){e.preventDefault();startCrop();return;}
+    if(e.key==='o'||e.key==='O'||e.key==='ㅐ'){e.preventDefault();toggleMode();return;}
+  }
   if(e.key==='Escape') lb.classList.remove('on');
   else if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
   else if(e.key==='1'||e.key==='ArrowUp'){e.preventDefault();vote(cur,1);setTimeout(()=>step(1),120);}
@@ -200,13 +220,92 @@ function setFin(c,st){
   const z=c.querySelector('.fz'); if(!z) return;
   if(!st){ z.innerHTML=''; c.dataset.done='0'; return; }
   if(st.st==='완성'){
-    c.dataset.done='1';
-    const u='_완성/'+encodeURIComponent(c.dataset.f);
-    z.innerHTML=`<a href="${u}" target="_blank">✂ 완성본 ✓ ${st.mic?'(마이크 지움+누끼)':''}</a>`
+    const changed=c.dataset.ver!==String(st.ver||0);
+    c.dataset.done='1'; c.dataset.ver=String(st.ver||0); c.dataset.mode=st.mode||'cut';
+    c.dataset.box=st.box?JSON.stringify(st.box):''; c.dataset.raw=st.raw?'1':'0';
+    if(changed&&cur===c&&lb.classList.contains('on')&&lb.classList.contains('fin')&&!cropping) openLb(c);
+    const u='_완성/'+encodeURIComponent(c.dataset.f)+'?v='+c.dataset.ver;
+    const kind=st.mode==='orig'?'원본 유지':(st.mic?'마이크 지움+누끼':'누끼');
+    z.innerHTML=`<a href="${u}" target="_blank">✂ 완성본 ✓ (${kind}${st.manual?' · 직접 자름':''})</a>`
       +`<a class="dl" href="${u}" download="${c.dataset.f}" title="이 완성본 받기">⬇ 받기</a>`
       +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
   } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }
   else { c.dataset.done='0'; z.textContent='✂ 완성본 '+(st.st==='대기'?'대기 중…':'만드는 중…'); }
+}
+// ── 완성본 고치기: 다시 자르기 / 원본으로 ──
+const cropEl=document.getElementById('crop'), msg=document.getElementById('e-msg');
+let cropping=false, rect=null, drag=null;
+function edSync(){
+  if(!cur) return;
+  document.getElementById('e-mode').textContent=cur.dataset.mode==='orig'?'✂ 다시 누끼로 (O)':'↩ 누끼 말고 원본으로 (O)';
+  msg.textContent='';
+}
+async function finEdit(body){
+  if(!saveOK){note('실행.bat → 5) 갤러리 열기 로 열었을 때 돼요');return false;}
+  msg.textContent='저장 중…';
+  try{
+    const r=await fetch('/api/fin_edit',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(Object.assign({lib:LIB,file:cur.dataset.f},body))});
+    const d=await r.json(); if(!r.ok) throw d.error||'저장 실패';
+    const c=cur; c.dataset.ver='';                 // 새 버전으로 다시 그리기
+    setFin(c,d.st); apply(); showFin=true; openLb(c); msg.textContent='저장했어요 ✓';
+    return true;
+  }catch(e){msg.textContent=''; note(typeof e==='string'?e:'저장 실패 — 프로그램 창이 켜져 있는지 확인해주세요'); return false;}
+}
+function toggleMode(){ finEdit({mode:cur.dataset.mode==='orig'?'cut':'orig'}); }
+document.getElementById('e-mode').onclick=e=>{e.stopPropagation();toggleMode();};
+document.getElementById('e-auto').onclick=e=>{e.stopPropagation();finEdit({crop:'auto'});};
+document.getElementById('e-crop').onclick=e=>{e.stopPropagation();startCrop();};
+document.getElementById('c-ok').onclick=e=>{e.stopPropagation();saveCrop();};
+document.getElementById('c-no').onclick=e=>{e.stopPropagation();endCrop();openLb(cur);};
+document.getElementById('c-full').onclick=e=>{e.stopPropagation();rect=[0,0,1,1];drawRect();};
+function startCrop(){
+  if(!cur||cur.dataset.done!=='1') return;
+  const orig=cur.dataset.mode==='orig';
+  if(!orig&&cur.dataset.raw!=='1'){note('이 완성본은 자르기 전 누끼가 없어서 다시 자를 수 없어요 — 👍를 껐다 다시 눌러주세요');return;}
+  cropping=true; lb.classList.add('cropping');
+  // 자르기 전 전체(누끼 전체 또는 원본)를 보여주고, 지금 잘린 영역을 표시
+  li.onload=()=>{li.onload=null; drawRect();};
+  li.src=orig?cur.dataset.f:'_cache/누끼원본/'+encodeURIComponent(cur.dataset.f)+'?v='+cur.dataset.ver;
+  try{rect=cur.dataset.box?JSON.parse(cur.dataset.box):[0,0,1,1];}catch(e){rect=[0,0,1,1];}
+  drawRect();
+}
+function endCrop(){cropping=false;lb.classList.remove('cropping');drag=null;}
+function drawRect(){
+  if(!rect) return; const W=li.clientWidth,H=li.clientHeight;
+  cropEl.style.left=(rect[0]*W)+'px'; cropEl.style.top=(rect[1]*H)+'px';
+  cropEl.style.width=((rect[2]-rect[0])*W)+'px'; cropEl.style.height=((rect[3]-rect[1])*H)+'px';
+}
+function pt(e){const b=li.getBoundingClientRect();
+  return [Math.min(1,Math.max(0,(e.clientX-b.left)/b.width)),Math.min(1,Math.max(0,(e.clientY-b.top)/b.height))];}
+document.getElementById('lbw').addEventListener('mousedown',e=>{
+  if(!cropping) return; e.preventDefault(); e.stopPropagation();
+  const p=pt(e), t=e.target;
+  if(t.tagName==='I') drag={k:t.className,p,r:rect.slice()};
+  else if(t===cropEl) drag={k:'move',p,r:rect.slice()};
+  else { rect=[p[0],p[1],p[0],p[1]]; drag={k:'se',p,r:rect.slice()}; drawRect(); }
+});
+window.addEventListener('mousemove',e=>{
+  if(!cropping||!drag) return;
+  const p=pt(e), r=drag.r.slice(), dx=p[0]-drag.p[0], dy=p[1]-drag.p[1];
+  if(drag.k==='move'){
+    const w=r[2]-r[0],h=r[3]-r[1]; const x=Math.min(1-w,Math.max(0,r[0]+dx)), y=Math.min(1-h,Math.max(0,r[1]+dy));
+    rect=[x,y,x+w,y+h];
+  } else {
+    let [x0,y0,x1,y1]=r;
+    if(drag.k.includes('w')) x0=p[0]; if(drag.k.includes('e')) x1=p[0];
+    if(drag.k.includes('n')) y0=p[1]; if(drag.k.includes('s')) y1=p[1];
+    rect=[Math.min(x0,x1),Math.min(y0,y1),Math.max(x0,x1),Math.max(y0,y1)];
+    if(drag.k==='se'&&drag.r[0]===drag.r[2]) rect=[Math.min(drag.p[0],p[0]),Math.min(drag.p[1],p[1]),Math.max(drag.p[0],p[0]),Math.max(drag.p[1],p[1])];
+  }
+  drawRect();
+});
+window.addEventListener('mouseup',()=>{drag=null;});
+window.addEventListener('resize',()=>{if(cropping) drawRect();});
+async function saveCrop(){
+  if(!rect||rect[2]-rect[0]<0.02||rect[3]-rect[1]<0.02){note('영역이 너무 작아요 — 다시 끌어서 골라주세요');return;}
+  const r=rect.map(v=>Math.round(v*100000)/100000);
+  endCrop(); await finEdit({crop:r});
 }
 async function poll(){
   if(!saveOK) return;
@@ -281,10 +380,16 @@ def write_gallery(lib: str) -> str:
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
            f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎(지우기) · F = 완성본(누끼) 보기<br>'
            f'👍 누른 컷은 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
-           f'🤷 애매는 남겨두기만 하고, 👎는 갤러리에서 바로 지워요 (원본은 그대로, 싫어하는 취향은 계속 학습).</div></header>'
+           f'🤷 애매는 남겨두기만 하고, 👎는 갤러리에서 바로 지워요 (원본은 그대로, 싫어하는 취향은 계속 학습).<br>'
+           f'완성본은 사람에 맞춰 자동으로 잘려요. 크게 연 완성본에서 C = 다시 자르기 · O = 누끼가 별로면 원본으로 두기.</div></header>'
            f'<main><div class="g">{"".join(cards)}</div>'
            f'<div class="empty">아직 완성본이 없어요. 전체 탭에서 마음에 드는 컷에 👍를 누르면 누끼가 만들어져요.</div></main>'
-           f'<div id="lb"><img alt=""><div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'
+           f'<div id="lb"><div id="lbw"><img alt=""><div id="crop"><i class="nw"></i><i class="ne"></i><i class="sw"></i><i class="se"></i></div></div>'
+           f'<div class="ed edf"><button id="e-crop">✂ 다시 자르기 (C)</button><button id="e-auto">⟲ 자동 자르기</button>'
+           f'<button id="e-mode">↩ 누끼 말고 원본으로 (O)</button><span id="e-msg"></span></div>'
+           f'<div class="ed edc"><span>끌어서 남길 영역을 고르세요 (모서리·가운데를 잡고 조절)</span>'
+           f'<button class="pri" id="c-ok">저장 (Enter)</button><button id="c-full">전체</button><button id="c-no">취소 (Esc)</button></div>'
+           f'<div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'
            f'<span>F 완성본 · ← → 이동 · Esc 닫기</span></div></div><div id="note"></div>'
            f'<script>{_JS}</script></body></html>')
     out = os.path.join(lib, "index.html")
