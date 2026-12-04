@@ -54,6 +54,27 @@ def load_feedback(lib: str) -> list[dict]:
         return []
 
 
+def _backup(lib: str, keep: int = 50) -> None:
+    """평가 기록 자동 백업: 10분마다 한 벌씩, 최근 50벌 보관 (_cache/평가백업)."""
+    import shutil
+    import time
+    src = feedback_path(lib)
+    if not os.path.exists(src):
+        return
+    d = os.path.join(lib, "_cache", "평가백업")
+    os.makedirs(d, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H") + f"{int(time.strftime('%M')) // 10}0"
+    dst = os.path.join(d, f"feedback_{stamp}.json")
+    if not os.path.exists(dst):
+        shutil.copyfile(src, dst)
+        olds = sorted(f for f in os.listdir(d) if f.startswith("feedback_"))
+        for f in olds[:-keep]:
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+
+
 def save_vote(lib: str, file: str, vote: float) -> dict | None:
     """갤러리에서 누른 평가 저장. vote: 1(👍) / 0.5(🤷 애매) / -1(👎) / 0(취소)."""
     pick = None
@@ -73,6 +94,7 @@ def save_vote(lib: str, file: str, vote: float) -> dict | None:
                    "tags": pick.get("tags", []),
                    "feat": pick.get("feat", {})})
     os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
+    _backup(lib)
     tmp = feedback_path(lib) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(fb, f, ensure_ascii=False)
