@@ -160,9 +160,37 @@ class _Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _bulk_dislike(self):
+        """평가 안 한 사진들을 한꺼번에 👎 (= 갤러리에서 지우기). 이미 평가한 사진은 건드리지 않음."""
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}")
+            root = self.directory
+            lib, files = str(body["lib"]), [str(f) for f in body["files"]]
+            if (os.sep in lib or "/" in lib or lib.startswith(".")
+                    or not os.path.isdir(os.path.join(root, lib, "_cache"))
+                    or any("/" in f or "\\" in f or f.startswith(".") for f in files)):
+                raise ValueError("잘못된 요청")
+            libp = os.path.join(root, lib)
+            done = set(taste.save_unrated_votes(libp, files, -1.0))
+            from . import trash
+            removed = trash.remove_picks(libp, lambda p: p.get("file") in done) if done else 0
+            out = json.dumps({"ok": True, "voted": sorted(done), "removed": removed}, ensure_ascii=False).encode()
+            self.send_response(200)
+        except Exception as e:
+            out = json.dumps({"error": str(e)}, ensure_ascii=False).encode()
+            self.send_response(400)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):
         if urllib.parse.urlparse(self.path).path == "/api/zip":
             self._zip()
+            return
+        if urllib.parse.urlparse(self.path).path == "/api/bulk_dislike":
+            self._bulk_dislike()
             return
         if urllib.parse.urlparse(self.path).path != "/api/vote":
             self.send_error(404)

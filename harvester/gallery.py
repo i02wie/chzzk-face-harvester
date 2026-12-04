@@ -55,6 +55,8 @@ padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
 .tabs button.on{color:var(--bg);background:var(--acc);border-color:var(--acc);font-weight:600}
 .tabs .zip{margin-left:auto;color:var(--acc);border-color:var(--acc);display:none}
 body.finview .tabs .zip{display:inline-block}
+.tabs .bulk{margin-left:auto;color:#ff7a7a;border-color:#ff5050}
+.tabs .bulk[hidden],body.finview .tabs .bulk{display:none}
 body.finview .c .im{background:repeating-conic-gradient(#3a3b40 0 25%,#2a2b30 0 50%) 0 0/18px 18px}
 body.finview .v,body.finview .lk{display:none}
 .fz a.dl{margin-left:8px;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:1px 7px}
@@ -90,6 +92,32 @@ function apply(){
   document.getElementById('tabfin').textContent=`✂ 완성본 ${all}`;
   document.getElementById('zipbtn').textContent=`⬇ 보이는 ${n}장 한꺼번에 받기 (zip)`;
   document.body.classList.toggle('none',fin&&n===0);
+  updBulk();
+}
+function updBulk(){
+  const un=unrated(); const bb=document.getElementById('bulkdn'); if(bb.disabled) return;
+  bb.hidden=!un.length||view==='fin';
+  bb.textContent=`👎 평가 안 한 ${un.length}장 전부 지우기`+(chip&&chip!=='__none'?` (지금 필터 안에서)`:'');
+}
+// 지금 보이는 것 중 평가 안 한 사진 (태그 필터를 켜두면 그 안에서만)
+function unrated(){
+  return [...document.querySelectorAll('.c')].filter(c=>!c.dataset.gone&&c.dataset.v==='0'
+    &&(chip===null||chip==='__none'||chipOk(c)));
+}
+async function bulkDislike(){
+  const cs=unrated(); if(!cs.length) return;
+  if(!saveOK){note('실행.bat → 5) 갤러리 열기 로 열었을 때 돼요');return;}
+  if(!confirm(`평가 안 한 ${cs.length}장을 전부 👎 처리할까요?\n\n갤러리와 결과 폴더에서 빠지고 _cache/삭제됨 으로 옮겨져요.\n(원본 사진 폴더는 그대로, 👍/🤷 누른 사진은 안 건드려요)`)) return;
+  const bb=document.getElementById('bulkdn'); bb.textContent='👎 정리하는 중…'; bb.disabled=true;
+  try{
+    const r=await fetch('/api/bulk_dislike',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({lib:LIB,files:cs.map(c=>c.dataset.f)})});
+    const d=await r.json(); if(!r.ok) throw d.error||0;
+    const gone=new Set(d.voted);
+    cs.forEach(c=>{ if(gone.has(c.dataset.f)) c.remove(); });
+    note(`👎 ${gone.size}장 정리했어요 (삭제됨 폴더로 옮김)`);
+  }catch(e){note('정리 실패 — 프로그램 창이 켜져 있는지 확인해주세요');}
+  bb.disabled=false; counts(); apply();
 }
 btns.forEach(b=>b.onclick=()=>{
   const on=!b.classList.contains('on'); btns.forEach(x=>x.classList.remove('on'));
@@ -116,6 +144,7 @@ async function zipVisible(){
   b.textContent=old;
 }
 document.getElementById('zipbtn').onclick=zipVisible;
+document.getElementById('bulkdn').onclick=bulkDislike;
 let saveOK=location.protocol.startsWith('http');
 function note(m){const n=document.getElementById('note');n.textContent=m;n.style.display='block';}
 if(!saveOK) note('평가를 저장하려면 실행.bat → 5) 갤러리 열기 로 열어주세요 (지금은 파일로 열려 있어서 저장이 안 돼요)');
@@ -140,6 +169,7 @@ function counts(){
   const u=all.filter(c=>c.dataset.v==='1').length, d=all.filter(c=>c.dataset.v==='-1').length;
   const m=all.filter(c=>c.dataset.v==='0.5').length;
   document.getElementById('cnt').textContent=`👍 ${u} · 🤷 ${m} · 👎 ${d}`;
+  if(document.getElementById('bulkdn')) updBulk();
 }
 document.querySelectorAll('.c').forEach(c=>{
   c.querySelector('.up').onclick=()=>vote(c,1);
@@ -245,6 +275,7 @@ def write_gallery(lib: str) -> str:
            f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span></h1>'
            f'<div class="tabs"><button class="on" data-view="all">전체</button>'
            f'<button id="tabfin" data-view="fin">✂ 완성본</button>'
+           f'<button class="bulk" id="bulkdn" hidden></button>'
            f'<button class="zip" id="zipbtn">⬇ 한꺼번에 받기 (zip)</button></div>'
            f'<div class="f">{"".join(filt)}</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '

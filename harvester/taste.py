@@ -102,6 +102,32 @@ def save_vote(lib: str, file: str, vote: float) -> dict | None:
     return {"ok": True, "n": len(fb)}
 
 
+def save_unrated_votes(lib: str, files: list[str], vote: float) -> list[str]:
+    """아직 평가 안 한 사진들에 한꺼번에 같은 평가를 저장 (한 번만 씀). 실제로 평가한 파일 목록 반환.
+    이미 👍/🤷/👎 한 사진은 절대 건드리지 않음."""
+    want = set(files)
+    picks = []
+    for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
+        with open(pj, encoding="utf-8") as f:
+            picks += [p for p in json.load(f) if p.get("file") in want]
+    fb = load_feedback(lib)
+    done = []
+    for pick in picks:
+        if vote_of(fb, pick["vod_id"], pick["t"]) != 0:
+            continue
+        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "file": pick["file"], "vote": float(vote),
+                   "tags": pick.get("tags", []), "feat": pick.get("feat", {})})
+        done.append(pick["file"])
+    if done:
+        os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
+        _backup(lib)
+        tmp = feedback_path(lib) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(fb, f, ensure_ascii=False)
+        os.replace(tmp, feedback_path(lib))
+    return done
+
+
 def _tol(vod_id: str) -> float:
     """같은 순간으로 볼 시간 차이.
     방송 컷: 다시 고르기를 하면 베스트 프레임이 조금 달라질 수 있어서 ±2초.
