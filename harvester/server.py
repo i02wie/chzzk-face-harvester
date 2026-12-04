@@ -32,7 +32,8 @@ def finished_on_disk(lib: str) -> dict:
                     continue
                 out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn"),
                           "mode": rep.get("mode", "cut"), "box": rep.get("box"), "manual": "crop" in rep,
-                          "ver": ver, "raw": os.path.exists(finish.raw_path(lib, f))}
+                          "ver": ver, "raw": os.path.exists(finish.raw_path(lib, f)),
+                          "q": rep.get("q"), "qp": rep.get("qp"), "star": bool(rep.get("star"))}
     return out
 
 
@@ -220,6 +221,15 @@ class _Handler(SimpleHTTPRequestHandler):
                     if len(c) != 4 or not (0 <= c[0] < c[2] <= 1 and 0 <= c[1] < c[3] <= 1):
                         raise ValueError("자를 영역이 이상해요")
                     kw["crop"] = [round(v, 5) for v in c]
+            if "star" in body:                    # ⭐ 베스트: 그림은 그대로, 표시만
+                finish.update_info(libp, file, star=True if body["star"] else None)
+                out = json.dumps({"ok": True, "st": finished_on_disk(libp).get(file)}, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
             if kw.get("mode") == "cut" and not finish.ensure_raw(libp, file):
                 raise ValueError("누끼 원본이 없어요 — 👍를 껐다 다시 눌러 새로 만들어주세요")
             finish.update_info(libp, file, **kw)
@@ -266,6 +276,9 @@ class _Handler(SimpleHTTPRequestHandler):
                     w.add(os.path.join(root, lib), file)
                 else:
                     w.cancel(os.path.join(root, lib), file)
+            elif vote < 0.75:                        # 👍 취소 → 완성본도 빼기
+                from . import finish
+                finish.remove_output(os.path.join(root, lib), file)
             if vote < 0:                             # 👎 → 갤러리·결과 폴더에서 빼기 (평가 기록은 학습용으로 남김)
                 from . import trash
                 res["removed"] = trash.remove_file(os.path.join(root, lib), file)

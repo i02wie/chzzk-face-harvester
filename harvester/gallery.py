@@ -63,6 +63,11 @@ border:1px solid #5a4520;border-radius:8px;padding:8px 14px;font-size:12px;displ
 font-size:13px;cursor:pointer}#lb .ed button:hover{border-color:var(--acc);color:var(--acc)}
 #lb .ed button.pri{background:var(--acc);color:var(--bg);border-color:var(--acc);font-weight:600}
 #lb .ed button:disabled{opacity:.4;cursor:default}
+.fz .st{background:none;border:none;color:var(--mut);font-size:15px;cursor:pointer;padding:0 4px 0 0;vertical-align:-1px}
+.fz .st.on{color:#ffd23f}.fz .q{margin-left:6px;color:var(--mut);font-size:11px}
+.c[data-star="1"]{border-color:#ffd23f}
+#lb .ed button.on{color:#ffd23f;border-color:#ffd23f}
+.finhint{display:none;color:var(--mut);font-size:12px;margin:0 0 8px}body.finview .finhint{display:block}
 .tabs{display:flex;gap:8px;align-items:center;margin:0 0 10px}
 .tabs button{background:transparent;color:var(--mut);border:1px solid var(--line);border-radius:8px;
 padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
@@ -90,8 +95,18 @@ function chipOk(c){
   if(k==='__md') return c.dataset.v==='0.5'; if(k==='__none') return c.dataset.v==='0';
   return c.dataset.t.split('|').includes(k);
 }
+function order(){
+  if(document.getElementById('lb').classList.contains('on')) return;   // 크게 보는 중엔 순서 유지
+  const g=document.querySelector('.g'); const all=[...g.children];
+  const fin=view==='fin';
+  const s=all.slice().sort((a,b)=>fin
+    ? ((b.dataset.star==='1')-(a.dataset.star==='1')) || ((+b.dataset.q||0)-(+a.dataset.q||0)) || (a.dataset.i-b.dataset.i)
+    : (a.dataset.i-b.dataset.i));
+  if(s.some((c,i)=>c!==all[i])) s.forEach(c=>g.appendChild(c));
+}
 function apply(){
   const fin=view==='fin';
+  order();
   document.body.classList.toggle('finview',fin);
   let n=0;
   document.querySelectorAll('.c').forEach(c=>{
@@ -170,7 +185,17 @@ async function vote(c,v){
     c.dataset.v='-1'; c.style.display='none'; c.dataset.gone='1';
     if(lb.classList.contains('on')&&cur===c){ if(nx&&nx!==c){openLb(nx);nx.scrollIntoView({block:'center'});} else lb.classList.remove('on'); }
     counts(); apply();
-  } else { c.dataset.v=String(v); syncLb(); counts(); }
+  } else {
+    const wasFin=c.dataset.done==='1'&&v<0.75&&c.dataset.v==='1';
+    c.dataset.v=String(v); syncLb(); counts();
+    if(wasFin&&saveOK){                       // 👍 취소 → 완성본도 빠짐
+      const z=c.querySelector('.fz'); if(z) z.innerHTML=''; c.dataset.done='0'; delete c.dataset.ver;
+      if(lb.classList.contains('on')&&cur===c&&lb.classList.contains('fin')){
+        const cs=cards(); const nx=cs[cs.indexOf(c)+1]||cs[cs.indexOf(c)-1]||null;
+        apply(); if(nx&&nx!==c) openLb(nx); else lb.classList.remove('on');
+      } else apply();
+    }
+  }
   if(!saveOK) return;
   try{const r=await fetch('/api/vote',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({lib:LIB,file:c.dataset.f,vote:v})}); if(!r.ok) throw 0;
@@ -201,15 +226,16 @@ function openLb(c){if(cropping) endCrop();cur=c;const fu=finUrl(c);li.src=(showF
   lb.classList.add('on');syncLb();edSync();}
 function syncLb(){if(cur) lb.dataset.v=cur.dataset.v;}
 function step(d){const cs=cards();const i=cs.indexOf(cur);const n=cs[i+d];if(n){openLb(n);n.scrollIntoView({block:'center'});}}
-lb.onclick=e=>{if(cropping) return; if(e.target===lb||e.target===li) lb.classList.remove('on');};
+lb.onclick=e=>{if(cropping) return; if(e.target===lb||e.target===li){lb.classList.remove('on');apply();}};
 document.addEventListener('keydown',e=>{
   if(!lb.classList.contains('on')) return;
   if(cropping){ if(e.key==='Enter'){e.preventDefault();saveCrop();} else if(e.key==='Escape'){e.preventDefault();endCrop();openLb(cur);} return; }
   if(lb.classList.contains('fin')){
     if(e.key==='c'||e.key==='C'||e.key==='ㅊ'){e.preventDefault();startCrop();return;}
     if(e.key==='o'||e.key==='O'||e.key==='ㅐ'){e.preventDefault();toggleMode();return;}
+    if(e.key==='s'||e.key==='S'||e.key==='ㄴ'){e.preventDefault();setStar(cur,cur.dataset.star!=='1');return;}
   }
-  if(e.key==='Escape') lb.classList.remove('on');
+  if(e.key==='Escape'){lb.classList.remove('on');apply();}
   else if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
   else if(e.key==='1'||e.key==='ArrowUp'){e.preventDefault();vote(cur,1);setTimeout(()=>step(1),120);}
   else if(e.key==='2'){e.preventDefault();vote(cur,0.5);setTimeout(()=>step(1),120);}
@@ -223,12 +249,17 @@ function setFin(c,st){
     const changed=c.dataset.ver!==String(st.ver||0);
     c.dataset.done='1'; c.dataset.ver=String(st.ver||0); c.dataset.mode=st.mode||'cut';
     c.dataset.box=st.box?JSON.stringify(st.box):''; c.dataset.raw=st.raw?'1':'0';
+    c.dataset.q=String(st.q??''); c.dataset.star=st.star?'1':'0';
     if(changed&&cur===c&&lb.classList.contains('on')&&lb.classList.contains('fin')&&!cropping) openLb(c);
     const u='_완성/'+encodeURIComponent(c.dataset.f)+'?v='+c.dataset.ver;
     const kind=st.mode==='orig'?'원본 유지':(st.mic?'마이크 지움+누끼':'누끼');
-    z.innerHTML=`<a href="${u}" target="_blank">✂ 완성본 ✓ (${kind}${st.manual?' · 직접 자름':''})</a>`
+    const qt=st.qp?Object.entries(st.qp).map(([k,v])=>`${k} ${Math.round(v*100)}`).join(' · '):'';
+    z.innerHTML=`<button class="st${st.star?' on':''}" title="베스트 (S) — 완성본 탭 맨 앞으로">${st.star?'★':'☆'}</button>`
+      +`<a href="${u}" target="_blank">✂ 완성본 ✓ (${kind}${st.manual?' · 직접 자름':''})</a>`
       +`<a class="dl" href="${u}" download="${c.dataset.f}" title="이 완성본 받기">⬇ 받기</a>`
+      +(st.q!=null?`<span class="q" title="품질 점수 — ${qt}">점수 ${st.q}</span>`:'')
       +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
+    z.querySelector('.st').onclick=ev=>{ev.stopPropagation();setStar(c,c.dataset.star!=='1');};
   } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }
   else { c.dataset.done='0'; z.textContent='✂ 완성본 '+(st.st==='대기'?'대기 중…':'만드는 중…'); }
 }
@@ -238,6 +269,8 @@ let cropping=false, rect=null, drag=null;
 function edSync(){
   if(!cur) return;
   document.getElementById('e-mode').textContent=cur.dataset.mode==='orig'?'✂ 다시 누끼로 (O)':'↩ 누끼 말고 원본으로 (O)';
+  const sb=document.getElementById('e-star'); const on=cur.dataset.star==='1';
+  sb.textContent=on?'★ 베스트 (S)':'☆ 베스트 (S)'; sb.classList.toggle('on',on);
   msg.textContent='';
 }
 async function finEdit(body){
@@ -252,6 +285,19 @@ async function finEdit(body){
     return true;
   }catch(e){msg.textContent=''; note(typeof e==='string'?e:'저장 실패 — 프로그램 창이 켜져 있는지 확인해주세요'); return false;}
 }
+async function setStar(c,on){
+  if(!saveOK){note('실행.bat → 5) 갤러리 열기 로 열었을 때 돼요');return;}
+  try{
+    const r=await fetch('/api/fin_edit',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({lib:LIB,file:c.dataset.f,star:on})});
+    const d=await r.json(); if(!r.ok) throw d.error||0;
+    setFin(c,d.st); if(cur===c) edSync();
+    apply();
+  }catch(e){note('저장 실패 — 프로그램 창이 켜져 있는지 확인해주세요');}
+}
+document.getElementById('e-star').onclick=e=>{e.stopPropagation();setStar(cur,cur.dataset.star!=='1');};
+document.getElementById('e-unlike').onclick=e=>{e.stopPropagation();
+  if(confirm('👍를 취소할까요? 이 사진의 완성본(누끼)도 지워져요. 원본 사진은 갤러리에 남아요.')) vote(cur,0);};
 function toggleMode(){ finEdit({mode:cur.dataset.mode==='orig'?'cut':'orig'}); }
 document.getElementById('e-mode').onclick=e=>{e.stopPropagation();toggleMode();};
 document.getElementById('e-auto').onclick=e=>{e.stopPropagation();finEdit({crop:'auto'});};
@@ -340,7 +386,7 @@ def write_gallery(lib: str) -> str:
     filt += [f'<button data-k="{e(k)}">{e(k)} {v}</button>'
              for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
     cards = []
-    for p in picks:
+    for ci, p in enumerate(picks):
         tags = p.get("tags") or [p["category"]]
         when = f'<span title="{e(p["time"])}">{e(p["time"])}</span>' if p.get("axis") == "가져옴" else e(p["time"])
         if p.get("vod_url"):
@@ -357,11 +403,11 @@ def write_gallery(lib: str) -> str:
         lk = (f' <span class="lk" title="취향 학습: 👍 받을 확률">♥{int(p["like"] * 100)}</span>'
               if p.get("like") is not None else "")
         cards.append(
-            f'<div class="c" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
+            f'<div class="c" data-i="{ci}" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
             f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
-            f'<div class="v"><button class="up" title="좋아요 (1)">👍</button>'
+            f'<div class="v"><button class="up" title="좋아요 (1) — 다시 누르면 취소">👍</button>'
             f'<button class="md" title="애매 — 남겨두되 완성본은 안 만듦 (2)">🤷</button>'
             f'<button class="dn" title="별로 — 갤러리에서 지움 (3)">👎</button></div>'
             f'<div class="fz">{fz}</div></div>')
@@ -377,16 +423,19 @@ def write_gallery(lib: str) -> str:
            f'<button class="bulk" id="bulkdn" hidden></button>'
            f'<button class="zip" id="zipbtn">⬇ 한꺼번에 받기 (zip)</button></div>'
            f'<div class="f">{"".join(filt)}</div>'
+           f'<div class="finhint">⭐ 베스트로 찍은 것 먼저, 그다음 품질 점수 순 (표정 크기 30 · 얼굴 선명도 30 · 누끼 깔끔함 20 · 얼굴 크기 20). '
+           f'☆를 눌러 베스트로 찍거나, 크게 열어서 S.</div>'
            f'<div class="hint">👍/👎를 누르면 취향을 배워서 다음 수집·다시 고르기 때 반영해요. '
            f'사진을 크게 연 상태에서 ← → 이동 · 1 = 👍 · 2 = 🤷 애매 · 3 = 👎(지우기) · F = 완성본(누끼) 보기<br>'
            f'👍 누른 컷은 자동으로 배경 누끼를 따서 _완성 폴더에 저장해요 (원본 픽셀은 그대로). '
            f'🤷 애매는 남겨두기만 하고, 👎는 갤러리에서 바로 지워요 (원본은 그대로, 싫어하는 취향은 계속 학습).<br>'
-           f'완성본은 사람에 맞춰 자동으로 잘려요. 크게 연 완성본에서 C = 다시 자르기 · O = 누끼가 별로면 원본으로 두기.</div></header>'
+           f'완성본은 사람에 맞춰 자동으로 잘려요. 크게 연 완성본에서 C = 다시 자르기 · O = 누끼가 별로면 원본으로 두기 · S = ⭐ 베스트. 👍를 다시 누르면 좋아요 취소.</div></header>'
            f'<main><div class="g">{"".join(cards)}</div>'
            f'<div class="empty">아직 완성본이 없어요. 전체 탭에서 마음에 드는 컷에 👍를 누르면 누끼가 만들어져요.</div></main>'
            f'<div id="lb"><div id="lbw"><img alt=""><div id="crop"><i class="nw"></i><i class="ne"></i><i class="sw"></i><i class="se"></i></div></div>'
            f'<div class="ed edf"><button id="e-crop">✂ 다시 자르기 (C)</button><button id="e-auto">⟲ 자동 자르기</button>'
-           f'<button id="e-mode">↩ 누끼 말고 원본으로 (O)</button><span id="e-msg"></span></div>'
+           f'<button id="e-mode">↩ 누끼 말고 원본으로 (O)</button><button id="e-star">☆ 베스트 (S)</button>'
+           f'<button id="e-unlike">👍 취소</button><span id="e-msg"></span></div>'
            f'<div class="ed edc"><span>끌어서 남길 영역을 고르세요 (모서리·가운데를 잡고 조절)</span>'
            f'<button class="pri" id="c-ok">저장 (Enter)</button><button id="c-full">전체</button><button id="c-no">취소 (Esc)</button></div>'
            f'<div class="bar"><b class="s1">👍 1</b><b class="s2">🤷 2</b><b class="s3">👎 3</b>'

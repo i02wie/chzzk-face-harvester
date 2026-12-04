@@ -389,7 +389,7 @@ def finish_one(fin: Finisher, lib: str, file: str, all_picks: dict[str, dict] | 
             rep["warn"] = "마이크가 얼굴(입·턱)을 가려서 그 부분은 AI가 새로 그렸어요 — 확인 필요"
     _write_png(raw_path(lib, file), rgba)
     prev = load_info(lib).get(file, {})
-    for k in ("mode", "crop"):                    # 직접 고른 크롭·원본 유지 설정은 유지
+    for k in ("mode", "crop", "star"):            # 직접 고른 크롭·원본 유지·⭐ 설정은 유지
         if k in prev:
             rep[k] = prev[k]
     rep["raw"] = True
@@ -548,6 +548,36 @@ def _cut(img: np.ndarray, box) -> np.ndarray:
     return img[y0:y1, x0:x1]
 
 
+def quality(out: np.ndarray, box, pick: dict, orig_mode: bool) -> tuple[int, dict]:
+    """완성본 정렬용 점수 0~100: 표정 크기·얼굴 선명도·누끼 깔끔함·얼굴 크기."""
+    H, W = out.shape[:2]
+    parts = {}
+    parts["표정"] = float(min(1.0, max(0.0, pick.get("pct", 0.5))))
+    face = pick.get("face")
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    sharp, size = 0.5, 0.5
+    if face and bw > 0 and bh > 0:
+        fx0, fy0 = (face[0] - box[0]) / bw, (face[1] - box[1]) / bh
+        fx1, fy1 = (face[2] - box[0]) / bw, (face[3] - box[1]) / bh
+        x0, y0 = int(max(0, fx0) * W), int(max(0, fy0) * H)
+        x1, y1 = int(min(1, fx1) * W), int(min(1, fy1) * H)
+        if x1 - x0 >= 8 and y1 - y0 >= 8:
+            g = cv2.cvtColor(out[y0:y1, x0:x1, :3], cv2.COLOR_BGR2GRAY)
+            g = cv2.resize(g, (128, max(16, int(128 * g.shape[0] / g.shape[1]))), interpolation=cv2.INTER_AREA)
+            sharp = min(1.0, float(cv2.Laplacian(g, cv2.CV_64F).var()) / 350.0)
+        size = min(1.0, max(0.0, (fx1 - fx0)) / 0.42)          # 얼굴이 화면 폭의 42% 이상이면 만점
+    parts["선명"], parts["얼굴크기"] = sharp, size
+    if orig_mode or out.ndim < 3 or out.shape[2] < 4:
+        parts["누끼"] = 0.4                                     # 원본 유지 = 누끼가 별로였던 사진
+    else:
+        a = out[..., 3]
+        solid = max(1, int((a > 235).sum()))
+        fuzz = int(((a > 20) & (a <= 235)).sum()) / solid      # 반투명 테두리가 많을수록 지저분
+        parts["누끼"] = float(max(0.0, 1.0 - fuzz * 6))
+    q = 0.30 * parts["표정"] + 0.30 * parts["선명"] + 0.20 * parts["누끼"] + 0.20 * parts["얼굴크기"]
+    return int(round(q * 100)), {k: round(v, 2) for k, v in parts.items()}
+
+
 def render(lib: str, file: str) -> dict:
     """설정(mode·crop)대로 _완성/<파일> 다시 만들기."""
     ensure_raw(lib, file)
@@ -559,7 +589,9 @@ def render(lib: str, file: str) -> dict:
         if img is None:
             raise RuntimeError("원본 사진을 읽지 못함")
         box = crop or [0.0, 0.0, 1.0, 1.0]
-        _imwrite_any(out, _cut(img, box))
+        res = _cut(img, box)
+        _imwrite_any(out, res)
+        q, qp = quality(res, box, _picks(lib).get(file, {}), True)
     else:
         raw = _imread_any(raw_path(lib, file))
         if raw is None or raw.ndim != 3 or raw.shape[2] != 4:
@@ -568,8 +600,10 @@ def render(lib: str, file: str) -> dict:
         rgba = raw.copy()
         rgba[..., 3] = clean_alpha(raw[..., 3], pick.get("face"))
         box = crop or auto_box(rgba[..., 3])
-        _imwrite_any(out, _cut(rgba, box))
-    return update_info(lib, file, box=[round(v, 5) for v in box])
+        res = _cut(rgba, box)
+        _imwrite_any(out, res)
+        q, qp = quality(res, box, pick, False)
+    return update_info(lib, file, box=[round(v, 5) for v in box], q=q, qp=qp)
 
 
 def migrate_outputs(lib: str, verbose: bool = True) -> int:
@@ -578,7 +612,8 @@ def migrate_outputs(lib: str, verbose: bool = True) -> int:
     if not os.path.isdir(d):
         return 0
     info = load_info(lib)
-    todo = [f for f in os.listdir(d) if f.lower().endswith(".png") and "box" not in info.get(f, {})]
+    todo = [f for f in os.listdir(d) if f.lower().endswith(".png")
+            and ("box" not in info.get(f, {}) or "q" not in info.get(f, {}))]
     done = 0
     for i, f in enumerate(todo):
         try:
@@ -587,10 +622,10 @@ def migrate_outputs(lib: str, verbose: bool = True) -> int:
                 done += 1
         except Exception as e:
             print(f"[완성본] {f} 자동 자르기 건너뜀: {e}")
-        if verbose and (i + 1) % 25 == 0:
-            print(f"[완성본] 사람에 맞춰 다시 자르는 중… {i + 1}/{len(todo)}")
+        if verbose and (i + 1) % 50 == 0:
+            print(f"[완성본] 완성본 정리 중 (자르기·점수 매기기)… {i + 1}/{len(todo)}")
     if verbose and done:
-        print(f"[완성본] 완성본 {done}장을 사람에 맞춰 다시 잘랐어요 (자르기 전 누끼는 _cache/누끼원본 에 보관)")
+        print(f"[완성본] 완성본 {done}장 정리 완료 (사람에 맞춰 자르기 + 품질 점수)")
     return done
 
 
