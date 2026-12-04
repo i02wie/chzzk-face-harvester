@@ -117,11 +117,13 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
     files: dict[str, str | bytes] = {
         "/index.html": os.path.join(WEB, "index.html"),
         "/jszip.min.js": os.path.join(WEB, "jszip.min.js"),     # '전부 받기' 압축용 (MIT, 외부 사이트 안 씀)
+        "/__forms.html": os.path.join(WEB, "__forms.html"),     # 받는 사람 👍/👎 (Netlify 폼)
         "/robots.txt": b"User-agent: *\nDisallow: /\n",
         "/_headers": (b"/*\n  X-Robots-Tag: noindex, nofollow, noarchive\n  Referrer-Policy: no-referrer\n"
                       b"/d/*\n  Cache-Control: no-cache\n"),
     }
     items = []
+    votes = load_votes(root)
     for lib in _libs(root):
         out = os.path.join(lib, finish.OUT_DIR)
         info = finish.load_info(lib)
@@ -150,7 +152,8 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
             tags = [t for t in (p.get("tags") or []) if t not in ("모아둔것",)]
             items.append({"id": iid, "v": int(stt.st_mtime), "name": fn, "lib": os.path.basename(lib),
                           "tags": tags, "star": 1 if rep.get("star") else 0, "q": rep.get("q"),
-                          "mode": rep.get("mode", "cut"), "w": fw, "h": fh})
+                          "mode": rep.get("mode", "cut"), "w": fw, "h": fh,
+                          "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
     title = c.get("title") or ""                       # 제목은 netlify.json 에 "title" 을 직접 넣었을 때만
     data = {"title": title, "updated": datetime.now(timezone.utc).isoformat(), "items": items}
     files[f"/d/{data_name(code)}.json"] = json.dumps(data, ensure_ascii=False).encode()
@@ -166,6 +169,82 @@ def _png_size(path: str) -> tuple[int, int] | None:
     except OSError:
         pass
     return None
+
+
+# ── 받는 사람 👍/👎 (Netlify 폼으로 모인 것) ──────────────
+
+def _votes_path(root: str) -> str:
+    return os.path.join(root, "_웹", "votes.json")
+
+
+def load_votes(root: str) -> dict:
+    try:
+        with open(_votes_path(root), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def fetch_votes(root: str, c: dict) -> bool:
+    """사이트에서 누른 👍/👎를 가져와 사진별로 합침 (한 사람은 마지막에 누른 것만). 바뀌었으면 True."""
+    latest: dict[tuple[str, str], tuple[str, int]] = {}
+    for page in range(1, 51):
+        subs = _req("GET", f"{API}/sites/{c['site_id']}/submissions?per_page=100&page={page}", c["token"])
+        if not subs:
+            break
+        for sub in subs:
+            d = sub.get("data") or {}
+            if (sub.get("form_name") or d.get("form-name")) != "vote" or d.get("bot-field"):
+                continue
+            iid, who = str(d.get("id", ""))[:40], str(d.get("who", ""))[:64]
+            try:
+                v = int(d.get("vote", 0))
+            except ValueError:
+                continue
+            if not iid or not who or v not in (-1, 0, 1):
+                continue
+            when = str(sub.get("created_at", ""))
+            if (who, iid) not in latest or when >= latest[(who, iid)][0]:
+                latest[(who, iid)] = (when, v)
+        if len(subs) < 100:
+            break
+    agg: dict[str, dict] = {}
+    for (who, iid), (_, v) in latest.items():
+        a = agg.setdefault(iid, {"up": 0, "dn": 0})
+        if v == 1:
+            a["up"] += 1
+        elif v == -1:
+            a["dn"] += 1
+    agg = {k: v for k, v in agg.items() if v["up"] or v["dn"]}
+    if agg == load_votes(root):
+        return False
+    os.makedirs(os.path.dirname(_votes_path(root)), exist_ok=True)
+    with open(_votes_path(root) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(agg, f, ensure_ascii=False)
+    os.replace(_votes_path(root) + ".tmp", _votes_path(root))
+    return True
+
+
+def votes_for_lib(lib: str) -> dict[str, dict]:
+    """내 갤러리 표시용: {파일 이름: {"up": n, "dn": n}}"""
+    c = load_conf()
+    if not c.get("code"):
+        return {}
+    root = os.path.dirname(os.path.abspath(lib))
+    votes = load_votes(root)
+    if not votes:
+        return {}
+    out = {}
+    d = os.path.join(lib, "_완성")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return {}
+    for fn in names:
+        v = votes.get(_id(c["code"], lib, fn))
+        if v:
+            out[fn] = v
+    return out
 
 
 # ── Netlify에 올리기 ──────────────────────────────────────
@@ -254,6 +333,11 @@ def sync(root: str, verbose: bool = True) -> int | None:
     c = load_conf()
     if not ready(c):
         return None
+    try:
+        fetch_votes(root, c)
+    except Exception as e:
+        if verbose:
+            print(f"[웹] 받는 사람 👍/👎 가져오기 건너뜀: {e}")
     files, items = collect(root, c)
     deploy(c, files, verbose)
     if verbose:
@@ -283,7 +367,8 @@ class AutoSync(threading.Thread):
                         sig.append((lib, e.name, st.st_mtime, st.st_size))
             except OSError:
                 pass
-            for p in [os.path.join(lib, "_cache", "finish.json")] + glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
+            for p in [os.path.join(lib, "_cache", "finish.json"), _votes_path(self.root)] \
+                    + glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
                 try:
                     sig.append((p, os.path.getmtime(p)))
                 except OSError:
@@ -291,9 +376,16 @@ class AutoSync(threading.Thread):
         return hash(tuple(sorted(sig)))
 
     def run(self):
+        last_votes = 0.0
         while True:
             try:
                 if ready():
+                    if time.time() - last_votes > 120:          # 2분마다 받는 사람 👍/👎 확인
+                        last_votes = time.time()
+                        try:
+                            fetch_votes(self.root, load_conf())
+                        except Exception:
+                            pass
                     s = self._sig()
                     if s != self.last_sig:
                         time.sleep(self.every)                # 여러 장이 연달아 바뀌면 한 번에

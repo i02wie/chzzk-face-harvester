@@ -21,6 +21,11 @@ def finished_on_disk(lib: str) -> dict:
     from . import finish
     out = {}
     d = os.path.join(lib, finish.OUT_DIR)
+    try:
+        from . import netsync
+        ext = netsync.votes_for_lib(lib)          # 공유 사이트에서 받는 사람이 누른 👍/👎
+    except Exception:
+        ext = {}
     info = finish.load_info(lib)
     if os.path.isdir(d):
         for f in os.listdir(d):
@@ -33,7 +38,8 @@ def finished_on_disk(lib: str) -> dict:
                 out[f] = {"st": "완성", "mic": rep.get("mic"), "warn": rep.get("warn"),
                           "mode": rep.get("mode", "cut"), "box": rep.get("box"), "manual": "crop" in rep,
                           "ver": ver, "raw": os.path.exists(finish.raw_path(lib, f)),
-                          "q": rep.get("q"), "qp": rep.get("qp"), "star": bool(rep.get("star"))}
+                          "q": rep.get("q"), "qp": rep.get("qp"), "star": bool(rep.get("star")),
+                          "ext": ext.get(f)}
     return out
 
 

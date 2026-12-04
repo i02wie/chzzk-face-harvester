@@ -259,6 +259,7 @@ function setFin(c,st){
       +`<a href="${u}" target="_blank">✂ 완성본 ✓ (${kind}${st.manual?' · 직접 자름':''})</a>`
       +`<a class="dl" href="${u}" download="${c.dataset.f}" title="이 완성본 받기">⬇ 받기</a>`
       +(st.q!=null?`<span class="q" title="품질 점수 — ${qt}">점수 ${st.q}</span>`:'')
+      +(st.ext?`<span class="q ext" title="공유 사이트에서 받는 사람들이 누른 것">외부 👍${st.ext.up} 👎${st.ext.dn}</span>`:'')
       +(st.warn?` <span class="w" title="${st.warn}">⚠ 확인 필요</span>`:'');
     z.querySelector('.st').onclick=ev=>{ev.stopPropagation();setStar(c,c.dataset.star!=='1');};
   } else if(st.st.startsWith('실패')){ c.dataset.done='0'; z.innerHTML=`<span class="x" title="${st.st}">✂ 실패</span>`; }

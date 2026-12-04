@@ -42,6 +42,9 @@ main{padding:22px 28px 60px}
 .info .tg{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
 .info a{color:var(--fg);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:1px 7px}
 .info a:hover{border-color:var(--acc);color:var(--acc)}
+.vb{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:1px 7px;font-size:12px;color:var(--mut);cursor:pointer}
+.vb:hover{border-color:var(--acc)}.vb.on{background:var(--fg);border-color:var(--fg);color:#fff}
+#lb .bar .vb{background:#2a2926;border-color:#3a3935;color:#eee;padding:5px 11px;font-size:13px}#lb .bar .vb.on{background:#fff;color:#111}
 .empty,.gate{max-width:420px;margin:80px auto;text-align:center;color:var(--mut)}
 .gate input{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:8px;width:220px;margin-right:6px}
 #lb{position:fixed;inset:0;z-index:9;background:rgba(20,19,17,.94);display:none;flex-direction:column;
@@ -71,7 +74,7 @@ main{padding:22px 28px 60px}
 </header>
 <main id="main"></main>
 <div id="lb"><div class="fr"><img alt=""></div>
-  <div class="bar"><span id="lbinfo"></span><a class="btn" id="lbdl" download>⬇ 받기</a>
+  <div class="bar"><span id="lbinfo"></span><span id="lbvote"></span><a class="btn" id="lbdl" download>⬇ 받기</a>
   <button id="lbprev">←</button><button id="lbnext">→</button><button id="lbx">닫기 (Esc)</button></div></div>
 <div id="toast"></div>
 <script src="jszip.min.js"></script>
@@ -98,14 +101,58 @@ async function load(first) {
     const d = await r.json();
     const fresh = data ? d.items.filter(x => !seen.has(x.id + x.v)) : [];
     data = d;
+    for (const k in pend) delete pend[k];
     if (first) { d.items.forEach(x => seen.add(x.id + x.v)); render(); }
-    else if (fresh.length || d.updated !== (load.last || d.updated)) {
+    else if (refreshVotes() || fresh.length || d.updated !== (load.last || d.updated)) {
       const nb = $('#newb'); nb.textContent = fresh.length ? `새 사진 ${fresh.length}장 · 눌러서 보기` : '업데이트됨 · 눌러서 보기';
       nb.style.display = 'inline-block';
       nb.onclick = () => { d.items.forEach(x => seen.add(x.id + x.v)); nb.style.display = 'none'; render(); };
     }
     load.last = d.updated;
   } catch (e) { if (first) gate('불러오지 못했어요. 잠시 뒤 새로고침 해주세요.'); }
+}
+// ── 👍/👎: 받는 사람 의견 (이 브라우저에서 누른 것만 기억, 다시 누르면 취소) ──
+function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } }
+const who = store('cg_who') || (() => { const w = Math.random().toString(36).slice(2) + Date.now().toString(36); store('cg_who', w); return w; })();
+const mine = store('cg_mine') || {};
+const pend = {};
+function counts(x) {
+  const p = pend[x.id] || { up: 0, dn: 0 };
+  return { up: Math.max(0, (x.up || 0) + p.up), dn: Math.max(0, (x.dn || 0) + p.dn) };
+}
+function voteHtml(x) {
+  const m = mine[x.id] || 0, n = counts(x);
+  return `<button class="vb${m === 1 ? ' on' : ''}" data-v="1" title="좋아요">👍 ${n.up || ''}</button>`
+    + `<button class="vb${m === -1 ? ' on' : ''}" data-v="-1" title="별로">👎 ${n.dn || ''}</button>`;
+}
+async function vote(x, v) {
+  const before = mine[x.id] || 0, after = before === v ? 0 : v;
+  const p = pend[x.id] = pend[x.id] || { up: 0, dn: 0 };
+  if (before === 1) p.up--; if (before === -1) p.dn--;
+  if (after === 1) p.up++; if (after === -1) p.dn++;
+  if (after) mine[x.id] = after; else delete mine[x.id];
+  store('cg_mine', mine);
+  refreshVotes();
+  try {
+    const body = new URLSearchParams({ 'form-name': 'vote', id: x.id, vote: String(after), who, 'bot-field': '' });
+    const r = await fetch('/__forms.html', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    if (!r.ok) throw 0;
+    toast(after ? '의견을 보냈어요 · 숫자는 몇 분 안에 모두에게 반영돼요' : '취소했어요', 2000);
+  } catch (e) { toast('보내지 못했어요. 잠시 뒤 다시 눌러주세요.'); }
+}
+function refreshVotes() {
+  const byId = {}; data.items.forEach(it => byId[it.id] = it);
+  shown = shown.map(it => byId[it.id] || it);
+  document.querySelectorAll('.c').forEach((c, i) => {
+    const x = shown[i]; if (!x) return; const box = c.querySelector('.info');
+    box.querySelectorAll('.vb').forEach(b => b.remove());
+    const a = box.querySelector('a'); a.insertAdjacentHTML('beforebegin', voteHtml(x));
+    box.querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
+  });
+  if ($('#lb').classList.contains('on') && shown[cur]) {
+    const x = shown[cur]; $('#lbvote').innerHTML = voteHtml(x);
+    $('#lbvote').querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
+  }
 }
 function sorted() {
   return data.items.slice().sort((a, b) => (b.star - a.star) || ((b.q || 0) - (a.q || 0)));
@@ -133,8 +180,9 @@ function render() {
     c.className = 'c' + (x.star ? ' star' : '') + (x.mode === 'orig' ? ' orig' : '');
     c.innerHTML = `<div class="im"><img loading="lazy" src="i/${x.id}.webp?v=${x.v}" alt=""></div>`
       + `<div class="info">${x.star ? '<span class="s">★</span>' : ''}<span class="tg">${(x.tags || []).join(' · ')}</span>`
-      + `<a href="f/${x.id}.png?v=${x.v}" download="${x.name}" title="원본 받기">⬇</a></div>`;
+      + voteHtml(x) + `<a href="f/${x.id}.png?v=${x.v}" download="${x.name}" title="원본 받기">⬇</a></div>`;
     c.querySelector('.info a').onclick = e => e.stopPropagation();
+    c.querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
     c.onclick = () => openLb(i);
     g.appendChild(c);
   });
@@ -146,6 +194,8 @@ function openLb(i) {
   $('#lb').classList.toggle('orig', x.mode === 'orig');
   $('#lbdl').href = `f/${x.id}.png?v=${x.v}`; $('#lbdl').setAttribute('download', x.name);
   $('#lbinfo').textContent = [`${cur + 1} / ${shown.length}`, (x.tags || []).join(' · '), `${x.w}×${x.h}`].filter(Boolean).join('  ·  ');
+  $('#lbvote').innerHTML = voteHtml(x);
+  $('#lbvote').querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
   $('#lb').classList.add('on');
 }
 function closeLb() { $('#lb').classList.remove('on'); }
