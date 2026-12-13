@@ -175,3 +175,6 @@ gestures:
   # 양손하트: two_hand_heart
 
 gesture_min_score: 0.6
+
+web:
+  include_tags: [정면오므림]   # 외부 공유 사이트에 👍 안 해도 바로 올릴 태그 (누끼 전엔 원본 크롭, 👍로 누끼가 생기면 누끼로 바뀜)

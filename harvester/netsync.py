@@ -82,6 +82,20 @@ def _libs(root: str) -> list[str]:
     return sorted(d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_완성")))
 
 
+def _include_tags() -> list[str]:
+    try:
+        import harvest  # noqa: F401  (프로그램 폴더에서 실행될 때)
+        cfg = harvest.load_cfg()
+    except Exception:
+        try:
+            import yaml
+            with open(os.path.join(HERE, "config.default.yaml"), encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+        except Exception:
+            cfg = {}
+    return list(((cfg.get("web") or {}).get("include_tags")) or [])
+
+
 def _picks(lib: str) -> dict:
     out = {}
     for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
@@ -154,6 +168,34 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
                           "tags": tags, "star": 1 if rep.get("star") else 0, "q": rep.get("q"),
                           "mode": rep.get("mode", "cut"), "w": fw, "h": fh,
                           "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
+    # 👍 안 해도 사이트에 바로 올릴 태그 (config.yaml 의 web.include_tags) — 누끼 전이라 원본 크롭으로
+    include = set(_include_tags())
+    if include:
+        for lib in _libs(root) + [d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_cache"))
+                                  and not os.path.isdir(os.path.join(d, "_완성"))]:
+            done = set(os.listdir(os.path.join(lib, "_완성"))) if os.path.isdir(os.path.join(lib, "_완성")) else set()
+            tdir = os.path.join(lib, "_cache", "web")
+            for fn, p in sorted(_picks(lib).items()):
+                tags = [t for t in (p.get("tags") or []) if t != "모아둔것"]
+                if fn in done or not (set(tags) & include):
+                    continue
+                src = os.path.join(lib, fn)
+                if not os.path.exists(src):
+                    continue
+                iid = _id(code, lib, "pick:" + fn)
+                th = os.path.join(tdir, iid + ".webp")
+                st_m = os.path.getmtime(src)
+                if not os.path.exists(th) or os.path.getmtime(th) < st_m:
+                    try:
+                        _thumb(src, th)
+                    except Exception:
+                        continue
+                fw, fh = _png_size(src) or (0, 0)
+                files[f"/i/{iid}.webp"] = th
+                files[f"/f/{iid}.png"] = src
+                items.append({"id": iid, "v": int(st_m), "name": fn, "lib": os.path.basename(lib), "tags": tags,
+                              "star": 0, "q": None, "mode": "orig", "w": fw, "h": fh,
+                              "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
     title = c.get("title") or ""                       # 제목은 netlify.json 에 "title" 을 직접 넣었을 때만
     data = {"title": title, "updated": datetime.now(timezone.utc).isoformat(), "items": items}
     files[f"/d/{data_name(code)}.json"] = json.dumps(data, ensure_ascii=False).encode()
@@ -358,7 +400,8 @@ class AutoSync(threading.Thread):
 
     def _sig(self):
         sig = []
-        for lib in _libs(self.root):
+        for lib in sorted(set(_libs(self.root)) | {d for d in glob.glob(os.path.join(self.root, "*"))
+                                                    if os.path.isdir(os.path.join(d, "_cache"))}):
             out = os.path.join(lib, "_완성")
             try:
                 for e in os.scandir(out):
