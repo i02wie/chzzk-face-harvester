@@ -220,7 +220,8 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
     v = scoring.raw_variables(df)
     base = pd.DataFrame([v.median()] * len(v), index=v.index)
     var = scoring.with_baseline(v, base)
-    ex = scoring.exclusive(scoring.expression_scores(var, cfg["expressions"]))
+    ex = scoring.exclusive(scoring.expression_scores(var, cfg["expressions"]),
+                           scoring.prefer_of(cfg["expressions"]), cfg["expression_min_score"])
     ge = scoring.exclusive(scoring.gesture_scores(df, cfg["gestures"]))
     exa, comps = scoring.exaggeration(df, var, cfg.get("exaggeration", {}), 1.0, return_parts=True)
     pct = exa.rank(pct=True).to_numpy()
@@ -273,7 +274,7 @@ def import_folder(src: str, lib: str, cfg: dict, models: dict) -> list[dict]:
 
 
 # 가져온 뒤에 새로 생긴 표정 분류 (rules.json 이 없는 예전 가져오기용)
-ADDED_LATER = {"겁먹음"}
+ADDED_LATER = {"겁먹음", "정면오므림"}
 
 
 def _known_path(pj: str) -> str:

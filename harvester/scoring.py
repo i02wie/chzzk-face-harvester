@@ -51,6 +51,10 @@ def raw_variables(df: pd.DataFrame) -> pd.DataFrame:
                               _mean(df, "cheekSquintLeft", "cheekSquintRight")], axis=1).max(axis=1)
     for k in ("yaw", "pitch", "roll"):
         v[k] = df[k] if k in df else np.nan
+    # 카메라를 정면으로 보는지: 고개 각도(좌우·위아래 중 큰 쪽, 도)와 시선이 가운데서 벗어난 정도(0~1)
+    v["head_turn"] = pd.concat([v["yaw"].abs(), v["pitch"].abs()], axis=1).max(axis=1)
+    v["gaze_off"] = pd.concat([v["side_gaze"], _mean(df, "eyeLookDownLeft", "eyeLookDownRight"),
+                               v["eyeLookUp"]], axis=1).max(axis=1)
     v = v.copy()
     v.loc[~face] = np.nan
     return v
@@ -111,12 +115,22 @@ def gesture_scores(df: pd.DataFrame, spec: dict) -> pd.DataFrame:
     return s
 
 
-def exclusive(scores: pd.DataFrame) -> pd.DataFrame:
-    """한 순간은 가장 강한 하나의 분류에만 (같은 컷이 폭소/놀람 둘 다 들어가는 것 방지)."""
+def prefer_of(spec: dict) -> set:
+    """설정에서 _prefer: true 인 분류들 (겹칠 때 우선)."""
+    return {n for n, t in spec.items() if isinstance(t, dict) and t.get("_prefer")}
+
+
+def exclusive(scores: pd.DataFrame, prefer: set | None = None, thr: float = 0.6) -> pd.DataFrame:
+    """한 순간은 가장 강한 하나의 분류에만 (같은 컷이 폭소/놀람 둘 다 들어가는 것 방지).
+    prefer: 더 구체적인 분류(예: 정면오므림 ⊂ 입내밀기) — 기준을 넘으면 겹치는 일반 분류보다 우선."""
     if scores.empty:
         return scores
     arr = scores.to_numpy()
-    keep = arr == arr.max(axis=1, keepdims=True)
+    cmp = arr.copy()
+    for j, c in enumerate(scores.columns):
+        if prefer and c in prefer:
+            cmp[:, j] = cmp[:, j] + np.where(arr[:, j] >= thr, 1.0, 0.0)
+    keep = cmp == cmp.max(axis=1, keepdims=True)
     return pd.DataFrame(np.where(keep, arr, 0.0), index=scores.index, columns=scores.columns)
 
 
@@ -259,7 +273,7 @@ def select(df: pd.DataFrame, cfg: dict, fps: float, taste_model: dict | None = N
     var, base = derive_variables(df, fps, cfg["analysis"]["baseline_window_min"])
     if "audio_db" in df:
         df = df.assign(audio_z=audio_z(df["audio_db"], fps))
-    ex = exclusive(expression_scores(var, cfg["expressions"]))
+    ex = exclusive(expression_scores(var, cfg["expressions"]), prefer_of(cfg["expressions"]), cfg["expression_min_score"])
     ge = exclusive(gesture_scores(df, cfg["gestures"]))
     exa_s, comps = exaggeration(df, var, cfg.get("exaggeration", {}), fps, return_parts=True)
     exa = exa_s.to_numpy()
