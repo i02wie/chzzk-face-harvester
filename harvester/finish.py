@@ -630,15 +630,19 @@ def migrate_outputs(lib: str, verbose: bool = True) -> int:
 
 
 def pending(lib: str, cfg: dict | None = None) -> list[str]:
-    """👍 받았는데 아직 완성본이 없는 사진들 + 지금 설정과 다르게 만들어진 완성본(예: 마이크 지우기 끈 뒤)."""
+    """👍 받았는데 아직 완성본이 없는 사진들 (+ 공유 사이트 자동 태그 사진) + 지금 설정과 다르게 만들어진 완성본."""
     from . import taste
     fb = taste.load_feedback(lib)
     picks = _picks(lib)
     info = load_info(lib)
     mic_now = wants_mic(cfg)
+    # 외부 공유 사이트에 👍 없이 바로 올리는 태그(web.include_tags, 기본 정면오므림)도 누끼를 따둠 (👎 한 건 빼고)
+    inc = set((((cfg or {}).get("web") or {}).get("include_tags")) or [])
     out = []
     for file, p in picks.items():
-        if taste.vote_of(fb, p["vod_id"], p["t"]) < 0.75:
+        v = taste.vote_of(fb, p["vod_id"], p["t"])
+        auto = bool(inc & set(p.get("tags") or [])) and v >= 0
+        if v < 0.75 and not auto:
             continue
         exists = os.path.exists(os.path.join(lib, OUT_DIR, file))
         rep = info.get(file, {})

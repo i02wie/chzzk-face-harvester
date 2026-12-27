@@ -55,10 +55,28 @@ class FinishWorker(threading.Thread):
         self.retries: dict = {}
         self.lock = threading.Lock()
         self.start()
+        threading.Thread(target=self._sweep, daemon=True).start()
 
-    def add(self, lib: str, file: str) -> None:
+    def _sweep(self):
+        """2분마다 아직 누끼가 없는 👍(+공유 자동 태그) 사진을 다시 확인해 대기열에 넣음 (창을 껐다 켰거나 중간에 생긴 것)."""
+        import time
+        while True:
+            time.sleep(120)
+            root = _SERVER.get("root")
+            if not root:
+                continue
+            try:
+                for d in sorted(os.listdir(root)):
+                    lib = os.path.join(root, d)
+                    if os.path.isdir(os.path.join(lib, "_cache")):
+                        queue_pending(lib, retry_failed=False)
+            except Exception:
+                pass
+
+    def add(self, lib: str, file: str, retry_failed: bool = True) -> None:
         with self.lock:
-            if self.status.get((lib, file)) in ("대기", "만드는 중"):
+            st = self.status.get((lib, file)) or ""
+            if st in ("대기", "만드는 중") or (not retry_failed and st.startswith("실패")):
                 return
             self.status[(lib, file)] = "대기"
         self.q.put((lib, file))
@@ -315,7 +333,7 @@ def start(root: str, model_dir: str | None = None, cfg: dict | None = None) -> s
     return _SERVER["url"]
 
 
-def queue_pending(lib: str) -> int:
+def queue_pending(lib: str, retry_failed: bool = True) -> int:
     """👍 받았는데 완성본이 없는 사진을 작업자에 넣음."""
     from . import finish
     w = _SERVER.get("worker")
@@ -323,7 +341,7 @@ def queue_pending(lib: str) -> int:
         return 0
     files = finish.pending(lib, w.cfg)
     for f in files:
-        w.add(os.path.abspath(lib), f)
+        w.add(os.path.abspath(lib), f, retry_failed)
     return len(files)
 
 
