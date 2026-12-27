@@ -249,14 +249,8 @@ def cmd_finish(a):
         return _cmd_finish(a)
 
 
-def _cmd_finish(a):
+def make_cutouts(lib: str, files: list[str], cfg: dict) -> None:
     from harvester import finish
-    lib = a.library
-    cfg = load_cfg()
-    files = finish.pending(lib, cfg) if not a.all else sorted(finish._picks(lib))
-    if not files:
-        print("만들 사진이 없어요. 갤러리에서 👍를 눌러주세요.")
-        return
     print(f"[완성본] {len(files)}장: " + ("마이크 지우기 + 배경 누끼" if finish.wants_mic(cfg) else "배경 누끼")
           + " (원본 픽셀 그대로)")
     fin = finish.Finisher(os.path.join(HERE, "models"), cfg)
@@ -274,6 +268,17 @@ def _cmd_finish(a):
     for w in warns:
         print("  ⚠", w)
     print(f"[완료] → {os.path.join(lib, finish.OUT_DIR)}")
+
+
+def _cmd_finish(a):
+    from harvester import finish
+    lib = a.library
+    cfg = load_cfg()
+    files = finish.pending(lib, cfg) if not a.all else sorted(finish._picks(lib))
+    if not files:
+        print("만들 사진이 없어요. 갤러리에서 👍를 눌러주세요.")
+        return
+    make_cutouts(lib, files, cfg)
     try:
         from harvester import netsync
         if netsync.ready():
@@ -370,6 +375,17 @@ def web_menu(root: str) -> None:
             return
         c["token"] = tok
         netsync.save_conf(c)
+    # 👍 했는데 아직 누끼가 없는 사진부터 만들고 올리기 (갤러리를 안 켜도)
+    from harvester import finish
+    cfg = load_cfg()
+    for lib in _libraries(root):
+        files = finish.pending(lib, cfg)
+        if files:
+            print(f"[웹] {os.path.basename(lib)}: 아직 누끼가 없는 👍 사진 {len(files)}장부터 만들게요")
+            try:
+                make_cutouts(lib, files, cfg)
+            except Exception as e:
+                print(f"[완성본] 누끼를 만들지 못했어요: {e}\n   (누끼 전 사진은 원본 크롭으로 먼저 올라가요)")
     try:
         netsync.sync(root)
     except Exception as e:

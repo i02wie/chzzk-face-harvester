@@ -177,15 +177,27 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
                           "mode": rep.get("mode", "cut"), "w": fw, "h": fh,
                           "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
     # 👍 안 해도 사이트에 바로 올릴 태그 (config.yaml 의 web.include_tags) — 누끼 전이라 원본 크롭으로
+    # 👍 했는데 누끼가 아직 없는 사진도 원본 크롭으로 먼저 올림 (누끼가 생기면 누끼로 바뀜)
+    from . import taste
     include = set(_include_tags())
-    if include:
+    if True:
         for lib in _libs(root) + [d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_cache"))
                                   and not os.path.isdir(os.path.join(d, "_완성"))]:
             done = set(os.listdir(os.path.join(lib, "_완성"))) if os.path.isdir(os.path.join(lib, "_완성")) else set()
             tdir = os.path.join(lib, "_cache", "web")
+            try:
+                fb = taste.load_feedback(lib)
+            except Exception:
+                fb = None
             for fn, p in sorted(_picks(lib).items()):
                 tags = [t for t in (p.get("tags") or []) if t != "모아둔것"]
-                if fn in done or not (set(tags) & include):
+                if fn in done:
+                    continue
+                try:
+                    v = taste.vote_of(fb, p["vod_id"], p["t"]) if fb is not None else 0.0
+                except Exception:
+                    v = 0.0
+                if v < 0 or not ((set(tags) & include) or v >= 0.75):
                     continue
                 src = os.path.join(lib, fn)
                 if not os.path.exists(src):
@@ -464,7 +476,8 @@ class AutoSync(threading.Thread):
                         sig.append((lib, e.name, st.st_mtime, st.st_size))
             except OSError:
                 pass
-            for p in [os.path.join(lib, "_cache", "finish.json"), _votes_path(self.root), _used_path(self.root)] \
+            for p in [os.path.join(lib, "_cache", "finish.json"), os.path.join(lib, "_cache", "feedback.json"),
+                      _votes_path(self.root), _used_path(self.root)] \
                     + glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
                 try:
                     sig.append((p, os.path.getmtime(p)))
