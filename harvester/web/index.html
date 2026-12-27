@@ -27,19 +27,35 @@ button:disabled{opacity:.5;cursor:default}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
 .chips button{border-radius:99px;padding:3px 11px;font-size:13px;color:var(--mut)}
 .chips button.on{background:var(--fg);border-color:var(--fg);color:#fff}
+.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:4px 12px;font-size:13px;color:var(--mut)}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button.on,.tools>button.on{background:var(--fg);color:#fff;border-color:var(--fg)}
+.tools>button{font-size:13px;padding:4px 12px;color:var(--mut)}
 main{padding:22px 28px 60px}
+.day{display:flex;align-items:baseline;gap:8px;margin:26px 0 10px;font-weight:700;font-size:15px}
+.day:first-child{margin-top:0}.day span{color:var(--mut);font-weight:400;font-size:13px}
+.ub{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:1px 7px;font-size:12px;color:var(--mut);cursor:pointer;white-space:nowrap}
+.ub:hover{border-color:var(--acc);color:var(--acc)}.ub.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.c.used .im img{opacity:.35}
+.c.used .im::after{content:"✓ 사용함";position:absolute;top:8px;left:8px;background:var(--acc);color:#fff;
+  font-size:12px;font-weight:600;border-radius:99px;padding:2px 9px}
+#lb .bar .ub{background:#2a2926;border-color:#3a3935;color:#eee;padding:5px 11px;font-size:13px}#lb .bar .ub.on{background:var(--acc);border-color:var(--acc)}
 .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}
 .c{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;cursor:zoom-in;
   transition:transform .12s,box-shadow .12s}
 .c:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.07)}
 .c.star{border-color:var(--star)}
-.im{aspect-ratio:1/1;display:flex;align-items:flex-end;justify-content:center;
+.im{position:relative;aspect-ratio:1/1;display:flex;align-items:flex-end;justify-content:center;
   background:repeating-conic-gradient(#ecebe7 0 25%,#f8f7f4 0 50%) 0 0/18px 18px}
 .c.orig .im{background:#eceae5}
 .im img{max-width:100%;max-height:100%;object-fit:contain;display:block}
 .info{display:flex;align-items:center;gap:6px;padding:8px 10px;font-size:12px;color:var(--mut)}
 .info .s{color:var(--star);font-size:14px}
-.info .tg{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
+.info{flex-wrap:wrap;row-gap:6px}
+.info .tg{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1 1 100%;min-height:18px}
+.info a{margin-left:auto}
 .info a{color:var(--fg);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:1px 7px}
 .info a:hover{border-color:var(--acc);color:var(--acc)}
 .vb{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:1px 7px;font-size:12px;color:var(--mut);cursor:pointer}
@@ -58,7 +74,8 @@ main{padding:22px 28px 60px}
 #lb .bar a:hover,#lb .bar button:hover{border-color:#fff}
 #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--fg);color:#fff;
   border-radius:10px;padding:9px 16px;font-size:13px;display:none;z-index:10}
-@media (max-width:600px){header,main{padding-left:14px;padding-right:14px}.g{grid-template-columns:repeat(2,1fr);gap:10px}}
+@media (max-width:600px){header,main{padding-left:14px;padding-right:14px}.g{grid-template-columns:repeat(2,1fr);gap:10px}
+  .info{gap:4px;padding:7px 8px}.info .vb,.info .ub,.info a{padding:1px 5px}}
 </style>
 </head>
 <body>
@@ -71,6 +88,11 @@ main{padding:22px 28px 60px}
     <button class="pri" id="zip">⬇ 보이는 것 전부 받기 (zip)</button>
   </div>
   <div class="chips" id="chips"></div>
+  <div class="tools">
+    <span class="seg" id="sortseg"><button data-s="best">추천순</button><button data-s="new">최신순</button></span>
+    <button id="hideu" title="'사용함' 체크한 사진 숨기기">안 쓴 것만</button>
+    <span class="meta" id="usedn"></span>
+  </div>
 </header>
 <main id="main"></main>
 <div id="lb"><div class="fr"><img alt=""></div>
@@ -102,6 +124,7 @@ async function load(first) {
     const fresh = data ? d.items.filter(x => !seen.has(x.id + x.v)) : [];
     data = d;
     for (const k in pend) delete pend[k];
+    settleUsed();
     if (first) { d.items.forEach(x => seen.add(x.id + x.v)); render(); }
     else if (refreshVotes() || fresh.length || d.updated !== (load.last || d.updated)) {
       const nb = $('#newb'); nb.textContent = fresh.length ? `새 사진 ${fresh.length}장 · 눌러서 보기` : '업데이트됨 · 눌러서 보기';
@@ -116,6 +139,32 @@ function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage
 const who = store('cg_who') || (() => { const w = Math.random().toString(36).slice(2) + Date.now().toString(36); store('cg_who', w); return w; })();
 const mine = store('cg_mine') || {};
 const pend = {};
+// ── '사용함' 체크: 모두에게 같이 보임 (누가 누르든 마지막에 누른 것 기준, 다시 누르면 해제) ──
+let sortMode = store('cg_sort') === 'new' ? 'new' : 'best', hideUsed = !!store('cg_hideused');
+const usedP = store('cg_usedp') || {};          // 내가 방금 누른 것 (사이트에 반영되기 전까지 화면에 먼저 보여줌)
+const isUsed = x => usedP[x.id] ? usedP[x.id][0] : (x.used ? 1 : 0);
+function settleUsed() {
+  const byId = {}; data.items.forEach(it => byId[it.id] = it);
+  for (const k in usedP) { const it = byId[k];
+    if (!it || (it.used ? 1 : 0) === usedP[k][0] || Date.now() - usedP[k][1] > 20 * 60000) delete usedP[k]; }
+  store('cg_usedp', usedP);
+}
+async function toggleUsed(x) {
+  const after = isUsed(x) ? 0 : 1;
+  usedP[x.id] = [after, Date.now()]; store('cg_usedp', usedP);
+  refreshVotes(); countUsed();
+  try {
+    const body = new URLSearchParams({ 'form-name': 'used', id: x.id, used: String(after), who, 'bot-field': '' });
+    const r = await fetch('/__forms.html', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    if (!r.ok) throw 0;
+    toast(after ? '사용함으로 체크했어요 · 몇 분 안에 모두에게 보여요' : '사용함 체크를 풀었어요', 2000);
+  } catch (e) { delete usedP[x.id]; store('cg_usedp', usedP); refreshVotes(); countUsed(); toast('보내지 못했어요. 잠시 뒤 다시 눌러주세요.'); }
+}
+function usedHtml(x) {
+  const u = isUsed(x);
+  return `<button class="ub${u ? ' on' : ''}" title="썸네일에 썼으면 체크 (U)">${u ? '✓ 사용함' : '사용 체크'}</button>`;
+}
+function countUsed() { const n = data.items.filter(isUsed).length; $('#usedn').textContent = n ? `사용함 ${n}장` : ''; }
 function counts(x) {
   const p = pend[x.id] || { up: 0, dn: 0 };
   return { up: Math.max(0, (x.up || 0) + p.up), dn: Math.max(0, (x.dn || 0) + p.dn) };
@@ -143,20 +192,24 @@ async function vote(x, v) {
 function refreshVotes() {
   const byId = {}; data.items.forEach(it => byId[it.id] = it);
   shown = shown.map(it => byId[it.id] || it);
-  document.querySelectorAll('.c').forEach((c, i) => {
-    const x = shown[i]; if (!x) return; const box = c.querySelector('.info');
-    box.querySelectorAll('.vb').forEach(b => b.remove());
-    const a = box.querySelector('a'); a.insertAdjacentHTML('beforebegin', voteHtml(x));
-    box.querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
+  document.querySelectorAll('.c').forEach(c => {
+    const x = shown[+c.dataset.i]; if (!x) return;
+    c.querySelector('.info').innerHTML = infoHtml(x); c.classList.toggle('used', !!isUsed(x));
   });
-  if ($('#lb').classList.contains('on') && shown[cur]) {
-    const x = shown[cur]; $('#lbvote').innerHTML = voteHtml(x);
-    $('#lbvote').querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
-  }
+  if ($('#lb').classList.contains('on') && shown[cur]) $('#lbvote').innerHTML = voteHtml(shown[cur]) + usedHtml(shown[cur]);
+  countUsed();
 }
 function sorted() {
-  return data.items.slice().sort((a, b) => (b.star - a.star) || ((b.q || 0) - (a.q || 0)));
+  const it = data.items.slice();
+  if (sortMode === 'new') return it.sort((a, b) => ((b.t || b.v) - (a.t || a.v)) || (b.star - a.star) || ((b.q || 0) - (a.q || 0)));
+  return it.sort((a, b) => (b.star - a.star) || ((b.q || 0) - (a.q || 0)));
 }
+function infoHtml(x) {
+  return `${x.star ? '<span class="s">★</span>' : ''}<span class="tg">${(x.tags || []).join(' · ')}</span>`
+    + voteHtml(x) + usedHtml(x) + `<a href="f/${x.id}.png?v=${x.v}" download="${x.name}" title="원본 받기">⬇</a>`;
+}
+const dayKey = x => { const d = new Date((x.t || x.v) * 1000); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
+const dayLabel = x => new Date((x.t || x.v) * 1000).toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
 function render() {
   $('#hd').style.display = '';
   $('#ttl').textContent = data.title || ''; $('#ttl').style.display = data.title ? '' : 'none';
@@ -172,37 +225,52 @@ function render() {
   $('#chips').innerHTML = '';
   keys.forEach(([k, label]) => { const b = document.createElement('button'); b.textContent = label;
     b.className = k === chip ? 'on' : ''; b.onclick = () => { chip = k; render(); }; $('#chips').appendChild(b); });
-  shown = sorted().filter(x => !chip || (chip === '__star' ? x.star : (x.tags || []).includes(chip)));
-  if (!shown.length) { $('#main').innerHTML = '<div class="empty">아직 사진이 없어요.</div>'; return; }
-  const g = document.createElement('div'); g.className = 'g';
+  document.querySelectorAll('#sortseg button').forEach(b => b.classList.toggle('on', b.dataset.s === sortMode));
+  $('#hideu').classList.toggle('on', hideUsed); countUsed();
+  shown = sorted().filter(x => (!chip || (chip === '__star' ? x.star : (x.tags || []).includes(chip))) && !(hideUsed && isUsed(x)));
+  if (!shown.length) { $('#main').innerHTML = `<div class="empty">${data.items.length ? '조건에 맞는 사진이 없어요.' : '아직 사진이 없어요.'}</div>`; return; }
+  const frag = document.createDocumentFragment(); let g = null, last = null;
   shown.forEach((x, i) => {
-    const c = document.createElement('div');
-    c.className = 'c' + (x.star ? ' star' : '') + (x.mode === 'orig' ? ' orig' : '');
-    c.innerHTML = `<div class="im"><img loading="lazy" src="i/${x.id}.webp?v=${x.v}" alt=""></div>`
-      + `<div class="info">${x.star ? '<span class="s">★</span>' : ''}<span class="tg">${(x.tags || []).join(' · ')}</span>`
-      + voteHtml(x) + `<a href="f/${x.id}.png?v=${x.v}" download="${x.name}" title="원본 받기">⬇</a></div>`;
-    c.querySelector('.info a').onclick = e => e.stopPropagation();
-    c.querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
-    c.onclick = () => openLb(i);
+    if (!g || (sortMode === 'new' && dayKey(x) !== last)) {
+      if (sortMode === 'new') {
+        last = dayKey(x); const n = shown.filter(y => dayKey(y) === last).length;
+        const h = document.createElement('div'); h.className = 'day'; h.innerHTML = `${dayLabel(x)} <span>${n}장</span>`; frag.appendChild(h);
+      }
+      g = document.createElement('div'); g.className = 'g'; frag.appendChild(g);
+    }
+    const c = document.createElement('div'); c.dataset.i = i;
+    c.className = 'c' + (x.star ? ' star' : '') + (x.mode === 'orig' ? ' orig' : '') + (isUsed(x) ? ' used' : '');
+    c.innerHTML = `<div class="im"><img loading="lazy" src="i/${x.id}.webp?v=${x.v}" alt=""></div><div class="info">${infoHtml(x)}</div>`;
     g.appendChild(c);
   });
-  $('#main').innerHTML = ''; $('#main').appendChild(g);
+  $('#main').innerHTML = ''; $('#main').appendChild(frag);
 }
+$('#main').onclick = e => {
+  const c = e.target.closest('.c'); if (!c) return; const i = +c.dataset.i, x = shown[i];
+  if (e.target.closest('a')) return;
+  const vb = e.target.closest('.vb'); if (vb) { vote(x, +vb.dataset.v); return; }
+  if (e.target.closest('.ub')) { toggleUsed(x); return; }
+  openLb(i);
+};
+$('#lbvote').onclick = e => { e.stopPropagation(); const x = shown[cur]; if (!x) return;
+  const vb = e.target.closest('.vb'); if (vb) vote(x, +vb.dataset.v); else if (e.target.closest('.ub')) toggleUsed(x); };
+document.querySelectorAll('#sortseg button').forEach(b => b.onclick = () => { sortMode = b.dataset.s; store('cg_sort', sortMode); render(); window.scrollTo(0, 0); });
+$('#hideu').onclick = () => { hideUsed = !hideUsed; store('cg_hideused', hideUsed); render(); };
 function openLb(i) {
   cur = (i + shown.length) % shown.length; const x = shown[cur];
   $('#lb img').src = `f/${x.id}.png?v=${x.v}`;
   $('#lb').classList.toggle('orig', x.mode === 'orig');
   $('#lbdl').href = `f/${x.id}.png?v=${x.v}`; $('#lbdl').setAttribute('download', x.name);
   $('#lbinfo').textContent = [`${cur + 1} / ${shown.length}`, (x.tags || []).join(' · '), `${x.w}×${x.h}`].filter(Boolean).join('  ·  ');
-  $('#lbvote').innerHTML = voteHtml(x);
-  $('#lbvote').querySelectorAll('.vb').forEach(b => b.onclick = e => { e.stopPropagation(); vote(x, +b.dataset.v); });
+  $('#lbvote').innerHTML = voteHtml(x) + usedHtml(x);
   $('#lb').classList.add('on');
 }
 function closeLb() { $('#lb').classList.remove('on'); }
 $('#lbx').onclick = closeLb; $('#lbprev').onclick = () => openLb(cur - 1); $('#lbnext').onclick = () => openLb(cur + 1);
 $('#lb').onclick = e => { if (e.target.id === 'lb') closeLb(); };
 document.addEventListener('keydown', e => { if (!$('#lb').classList.contains('on')) return;
-  if (e.key === 'Escape') closeLb(); if (e.key === 'ArrowLeft') openLb(cur - 1); if (e.key === 'ArrowRight') openLb(cur + 1); });
+  if (e.key === 'Escape') closeLb(); if (e.key === 'ArrowLeft') openLb(cur - 1); if (e.key === 'ArrowRight') openLb(cur + 1);
+  if ((e.key === 'u' || e.key === 'U') && shown[cur]) toggleUsed(shown[cur]); });
 $('#zip').onclick = async () => {
   if (!shown.length) return;
   const b = $('#zip'); b.disabled = true; const zip = new JSZip(); let n = 0;

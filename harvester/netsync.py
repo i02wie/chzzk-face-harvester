@@ -138,6 +138,9 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
     }
     items = []
     votes = load_votes(root)
+    used = load_used(root)
+    added = _load_json(_added_path(root))
+    added0 = dict(added)
     for lib in _libs(root):
         out = os.path.join(lib, finish.OUT_DIR)
         info = finish.load_info(lib)
@@ -164,7 +167,12 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
             files[f"/i/{iid}.webp"] = th
             files[f"/f/{iid}.png"] = src
             tags = [t for t in (p.get("tags") or []) if t not in ("모아둔것",)]
-            items.append({"id": iid, "v": int(stt.st_mtime), "name": fn, "lib": os.path.basename(lib),
+            pid = _id(code, lib, "pick:" + fn)               # 👍 전에 원본으로 올라가 있던 같은 사진
+            if iid not in added:
+                rawp = finish.raw_path(lib, fn)              # 누끼를 처음 만든 때 (다시 자르기로 안 바뀜)
+                added[iid] = added.get(pid) or int(os.path.getmtime(rawp) if os.path.exists(rawp) else stt.st_mtime)
+            items.append({"id": iid, "v": int(stt.st_mtime), "t": added[iid], "used": 1 if used.get(iid, used.get(pid)) else 0,
+                          "name": fn, "lib": os.path.basename(lib),
                           "tags": tags, "star": 1 if rep.get("star") else 0, "q": rep.get("q"),
                           "mode": rep.get("mode", "cut"), "w": fw, "h": fh,
                           "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
@@ -193,9 +201,13 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
                 fw, fh = _png_size(src) or (0, 0)
                 files[f"/i/{iid}.webp"] = th
                 files[f"/f/{iid}.png"] = src
-                items.append({"id": iid, "v": int(st_m), "name": fn, "lib": os.path.basename(lib), "tags": tags,
+                added.setdefault(iid, int(st_m))
+                items.append({"id": iid, "v": int(st_m), "t": added[iid], "used": 1 if used.get(iid) else 0,
+                              "name": fn, "lib": os.path.basename(lib), "tags": tags,
                               "star": 0, "q": None, "mode": "orig", "w": fw, "h": fh,
                               "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
+    if added != added0:
+        _save_json(_added_path(root), added)
     title = c.get("title") or ""                       # 제목은 netlify.json 에 "title" 을 직접 넣었을 때만
     data = {"title": title, "updated": datetime.now(timezone.utc).isoformat(), "items": items}
     files[f"/d/{data_name(code)}.json"] = json.dumps(data, ensure_ascii=False).encode()
@@ -219,6 +231,34 @@ def _votes_path(root: str) -> str:
     return os.path.join(root, "_웹", "votes.json")
 
 
+def _used_path(root: str) -> str:
+    return os.path.join(root, "_웹", "used.json")
+
+
+def _added_path(root: str) -> str:
+    return os.path.join(root, "_웹", "added.json")      # 사진이 사이트에 처음 올라간 시각 (최신순 정렬용)
+
+
+def _load_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_json(path: str, d: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def load_used(root: str) -> dict:
+    """사이트에서 '사용함' 체크된 사진 {id: 1} (누가 체크하든 모두에게 같게, 마지막에 누른 것 기준)"""
+    return _load_json(_used_path(root))
+
+
 def load_votes(root: str) -> dict:
     try:
         with open(_votes_path(root), encoding="utf-8") as f:
@@ -230,13 +270,22 @@ def load_votes(root: str) -> dict:
 def fetch_votes(root: str, c: dict) -> bool:
     """사이트에서 누른 👍/👎를 가져와 사진별로 합침 (한 사람은 마지막에 누른 것만). 바뀌었으면 True."""
     latest: dict[tuple[str, str], tuple[str, int]] = {}
+    used_last: dict[str, tuple[str, int]] = {}
     for page in range(1, 51):
         subs = _req("GET", f"{API}/sites/{c['site_id']}/submissions?per_page=100&page={page}", c["token"])
         if not subs:
             break
         for sub in subs:
             d = sub.get("data") or {}
-            if (sub.get("form_name") or d.get("form-name")) != "vote" or d.get("bot-field"):
+            form = sub.get("form_name") or d.get("form-name")
+            if d.get("bot-field"):
+                continue
+            if form == "used":
+                iid, when = str(d.get("id", ""))[:40], str(sub.get("created_at", ""))
+                if iid and str(d.get("used", "")) in ("0", "1") and (iid not in used_last or when >= used_last[iid][0]):
+                    used_last[iid] = (when, int(d["used"]))
+                continue
+            if form != "vote":
                 continue
             iid, who = str(d.get("id", ""))[:40], str(d.get("who", ""))[:64]
             try:
@@ -258,13 +307,15 @@ def fetch_votes(root: str, c: dict) -> bool:
         elif v == -1:
             a["dn"] += 1
     agg = {k: v for k, v in agg.items() if v["up"] or v["dn"]}
-    if agg == load_votes(root):
-        return False
-    os.makedirs(os.path.dirname(_votes_path(root)), exist_ok=True)
-    with open(_votes_path(root) + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(agg, f, ensure_ascii=False)
-    os.replace(_votes_path(root) + ".tmp", _votes_path(root))
-    return True
+    used = {k: 1 for k, (_, v) in used_last.items() if v}
+    changed = False
+    if agg != load_votes(root):
+        _save_json(_votes_path(root), agg)
+        changed = True
+    if used != load_used(root):
+        _save_json(_used_path(root), used)
+        changed = True
+    return changed
 
 
 def votes_for_lib(lib: str) -> dict[str, dict]:
@@ -273,8 +324,8 @@ def votes_for_lib(lib: str) -> dict[str, dict]:
     if not c.get("code"):
         return {}
     root = os.path.dirname(os.path.abspath(lib))
-    votes = load_votes(root)
-    if not votes:
+    votes, used = load_votes(root), load_used(root)
+    if not votes and not used:
         return {}
     out = {}
     d = os.path.join(lib, "_완성")
@@ -283,7 +334,10 @@ def votes_for_lib(lib: str) -> dict[str, dict]:
     except OSError:
         return {}
     for fn in names:
-        v = votes.get(_id(c["code"], lib, fn))
+        iid = _id(c["code"], lib, fn)
+        v = dict(votes.get(iid) or {})
+        if used.get(iid) or used.get(_id(c["code"], lib, "pick:" + fn)):
+            v["used"] = 1
         if v:
             out[fn] = v
     return out
@@ -410,7 +464,7 @@ class AutoSync(threading.Thread):
                         sig.append((lib, e.name, st.st_mtime, st.st_size))
             except OSError:
                 pass
-            for p in [os.path.join(lib, "_cache", "finish.json"), _votes_path(self.root)] \
+            for p in [os.path.join(lib, "_cache", "finish.json"), _votes_path(self.root), _used_path(self.root)] \
                     + glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
                 try:
                     sig.append((p, os.path.getmtime(p)))
