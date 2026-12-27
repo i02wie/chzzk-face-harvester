@@ -47,20 +47,48 @@ def rembg_packages() -> list[str]:
     return ["rembg", "onnxruntime-gpu[cuda,cudnn]"] if has_nvidia() else ["rembg[cpu]"]
 
 
-def ensure_rembg() -> None:
+def _ort_ok() -> bool:
+    """누끼 도구(onnxruntime + rembg)가 제대로 쓸 수 있는 상태인지."""
     try:
-        import onnxruntime  # noqa: F401
+        import onnxruntime as ort
+        if not (hasattr(ort, "SessionOptions") and hasattr(ort, "InferenceSession")):
+            return False                      # CPU판·GPU판이 겹쳐 깔렸다 하나만 지워져서 반쯤 비어 있는 상태
+        if has_nvidia() and "CUDAExecutionProvider" not in ort.get_available_providers():
+            return False
         import rembg  # noqa: F401
-        if has_nvidia() and "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-            raise ImportError
-    except ImportError:
-        print("[완성본] 누끼 도구 설치 중…" + (" (NVIDIA 그래픽카드용)" if has_nvidia() else ""))
-        if has_nvidia():   # CPU판이 먼저 깔려 있으면 GPU판과 충돌해서 정리
-            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime"])
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                            *rembg_packages()])
-        if r.returncode != 0:
-            raise RuntimeError("누끼 도구 설치 실패 — 위 메시지를 Claude에게 보여주세요")
+        return True
+    except Exception:
+        return False
+
+
+def _ort_dists() -> set[str]:
+    try:
+        from importlib.metadata import distributions
+        return {(d.metadata["Name"] or "").lower() for d in distributions()} & {"onnxruntime", "onnxruntime-gpu"}
+    except Exception:
+        return set()
+
+
+def ensure_rembg() -> None:
+    both = {"onnxruntime", "onnxruntime-gpu"} <= _ort_dists()
+    if _ort_ok() and not (has_nvidia() and both):
+        return
+    broken = "onnxruntime" in sys.modules or bool(_ort_dists())
+    print("[완성본] 누끼 도구 " + ("고치는 중 (설치가 꼬여 있어서 깨끗이 다시 깔아요)…" if broken else "설치 중…")
+          + (" (NVIDIA 그래픽카드용)" if has_nvidia() else ""))
+    # CPU판·GPU판이 같은 폴더를 같이 써서, 둘 다 지운 뒤 하나만 새로 깔아야 깨끗해짐
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime", "onnxruntime-gpu"])
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir",
+                        *rembg_packages()])
+    if r.returncode != 0:
+        raise RuntimeError("누끼 도구 설치 실패 — 위 메시지를 Claude에게 보여주세요")
+    import importlib
+    for k in [k for k in sys.modules if k.split(".")[0] in ("onnxruntime", "rembg")]:
+        del sys.modules[k]                    # 이 창에서 바로 새로 깐 걸 쓰도록
+    importlib.invalidate_caches()
+    if not _ort_ok():
+        raise RuntimeError("누끼 도구를 다시 깔았어요 — 검은 창을 닫고 실행.bat 을 다시 켜 주세요")
+    print("[완성본] 누끼 도구 준비 완료 ✓")
 
 
 def ensure_deps(need_mic: bool = True) -> None:
