@@ -91,6 +91,57 @@ def ensure_rembg() -> None:
     print("[완성본] 누끼 도구 준비 완료 ✓")
 
 
+
+# ── 그래픽카드(GPU) 누끼 시험 ─────────────────────────────
+_GPU_TEST = r"""
+import sys
+import onnxruntime as ort
+if hasattr(ort, "preload_dlls"):
+    ort.preload_dlls()
+from PIL import Image
+from rembg import new_session, remove
+s = new_session(sys.argv[1], providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+if "CUDAExecutionProvider" not in s.inner_session.get_providers():
+    sys.exit(3)
+remove(Image.new("RGB", (96, 96), (128, 128, 128)), session=s, only_mask=True, post_process_mask=False)
+print("GPU_OK")
+"""
+# 빠진 DLL 이름 → 그걸 담은 pip 패키지
+_CUDA_PKGS = {"cublas": "nvidia-cublas-cu12", "cudnn": "nvidia-cudnn-cu12", "cufft": "nvidia-cufft-cu12",
+              "curand": "nvidia-curand-cu12", "cudart": "nvidia-cuda-runtime-cu12", "nvrtc": "nvidia-cuda-nvrtc-cu12"}
+_GPU_STATE: dict = {}
+
+
+def _gpu_try(model: str) -> tuple[bool, str]:
+    try:
+        r = subprocess.run([sys.executable, "-c", _GPU_TEST, model], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+    except Exception as e:
+        return False, str(e)
+    return (r.returncode == 0 and "GPU_OK" in r.stdout), (r.stderr + r.stdout)[-1500:]
+
+
+def gpu_ready(model: str) -> bool:
+    """다른 창(프로세스)에서 그래픽카드 누끼를 한 번 해보고, 안 되면 빠진 CUDA 부품을 다시 깔아 한 번 더."""
+    if model in _GPU_STATE:
+        return _GPU_STATE[model]
+    print("[완성본] 그래픽카드로 누끼가 되는지 시험 중…")
+    ok, log = _gpu_try(model)
+    if not ok:
+        low = log.lower()
+        pkgs = sorted({pkg for k, pkg in _CUDA_PKGS.items() if k in low}) or ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+        print("[완성본] 그래픽카드 부품이 빠져 있어서 다시 깔아요 (" + ", ".join(pkgs) + ") — 몇 분 걸릴 수 있어요")
+        subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *rembg_packages()])
+        subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                        "--force-reinstall", "--no-deps", *pkgs])
+        ok, log = _gpu_try(model)
+    if not ok:
+        tail = [ln for ln in log.strip().splitlines() if ln.strip()][-2:]
+        print("[완성본] 그래픽카드로는 안 돼서 CPU로 할게요 (느리지만 결과는 같아요)\n   이유: " + " / ".join(tail))
+    _GPU_STATE[model] = ok
+    return ok
+
+
 def ensure_deps(need_mic: bool = True) -> None:
     if not need_mic:                    # 누끼만이면 rembg만 있으면 됨
         ensure_rembg()
@@ -230,27 +281,33 @@ class Finisher:
         from PIL import Image
         from rembg import new_session, remove
         if self._rembg is None:
-            try:
-                import onnxruntime as ort
-                if hasattr(ort, "preload_dlls"):
-                    ort.preload_dlls()            # pip로 받은 CUDA 라이브러리 불러오기
-            except Exception:
-                pass
+            model = self.cfg.get("cutout_model", "birefnet-portrait")
             print("[완성본] 누끼 모델 준비 중 (처음 한 번 약 1GB 다운로드)…")
+            cpu = ["CPUExecutionProvider"]
             last = None
-            for attempt in range(4):              # 큰 파일이라 중간에 끊기면 다시 받기
+            for attempt in range(4):              # 큰 파일이라 중간에 끊기면 다시 받기 (받기는 CPU로 안전하게)
                 try:
-                    self._rembg = new_session(self.cfg.get("cutout_model", "birefnet-portrait"))
+                    self._rembg = new_session(model, providers=cpu)
                     break
                 except Exception as e:
                     last = e
                     print(f"  다운로드가 끊겨서 다시 시도해요 ({attempt + 1}/4)")
             if self._rembg is None:
                 raise RuntimeError(f"누끼 모델을 받지 못했어요: {last}")
+            # 그래픽카드는 따로 한 번 시험해 보고 씀 — 부품(DLL)이 빠져 있으면 프로그램이 통째로 꺼져서
+            if has_nvidia() and gpu_ready(model):
+                try:
+                    import onnxruntime as ort
+                    if hasattr(ort, "preload_dlls"):
+                        ort.preload_dlls()        # pip로 받은 CUDA 라이브러리 불러오기
+                    self._rembg = new_session(model, providers=["CUDAExecutionProvider"] + cpu)
+                except Exception as e:
+                    print(f"[완성본] 그래픽카드 준비 실패 → CPU로 할게요 ({e})")
+                    self._rembg = new_session(model, providers=cpu)
             try:
                 prov = self._rembg.inner_session.get_providers()
                 print("[완성본] 누끼: " + ("그래픽카드(GPU) 사용 ✓" if "CUDAExecutionProvider" in prov
-                                         else "CPU 사용 (그래픽카드를 못 써서 느릴 수 있어요)"))
+                                         else "CPU 사용 (그래픽카드보다 느리지만 결과는 같아요)"))
             except Exception:
                 pass
         m = remove(Image.fromarray(rgb), session=self._rembg, only_mask=True, post_process_mask=False)
