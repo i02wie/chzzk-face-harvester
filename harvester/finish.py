@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 
 import cv2
@@ -121,24 +122,57 @@ def _gpu_try(model: str) -> tuple[bool, str]:
     return (r.returncode == 0 and "GPU_OK" in r.stdout), (r.stderr + r.stdout)[-1500:]
 
 
+def _gpu_cache_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "gpu_check.json")
+
+
+def _ort_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("onnxruntime-gpu")
+    except Exception:
+        return "?"
+
+
 def gpu_ready(model: str) -> bool:
-    """다른 창(프로세스)에서 그래픽카드 누끼를 한 번 해보고, 안 되면 빠진 CUDA 부품을 다시 깔아 한 번 더."""
+    """다른 창(프로세스)에서 그래픽카드 누끼를 한 번 해보고, 안 되면 빠진 CUDA 부품을 다시 깔아 한 번 더.
+    결과는 기억해 둠 — 예전엔 켤 때마다 시험하고 부품(수백 MB)을 다시 받아서 인터넷·컴퓨터가 느려졌음."""
     if model in _GPU_STATE:
+        return _GPU_STATE[model]
+    key = f"{model}|{_ort_version()}"
+    try:
+        with open(_gpu_cache_path(), encoding="utf-8") as f:
+            memo = json.load(f)
+    except (OSError, ValueError):
+        memo = {}
+    m = memo.get(key)
+    if m and time.time() - m.get("at", 0) < 14 * 86400:
+        _GPU_STATE[model] = bool(m["ok"])
+        if not m["ok"]:
+            print("[완성본] 이 컴퓨터는 그래픽카드 누끼가 안 돼서 CPU로 해요 (지난번 확인 결과)")
         return _GPU_STATE[model]
     print("[완성본] 그래픽카드로 누끼가 되는지 시험 중…")
     ok, log = _gpu_try(model)
-    if not ok:
+    if not ok and not memo.get(key + "|repaired"):
         low = log.lower()
         pkgs = sorted({pkg for k, pkg in _CUDA_PKGS.items() if k in low}) or ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
         print("[완성본] 그래픽카드 부품이 빠져 있어서 다시 깔아요 (" + ", ".join(pkgs) + ") — 몇 분 걸릴 수 있어요")
         subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *rembg_packages()])
         subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
                         "--force-reinstall", "--no-deps", *pkgs])
+        memo[key + "|repaired"] = True             # 부품 다시 깔기는 한 번만
         ok, log = _gpu_try(model)
     if not ok:
         tail = [ln for ln in log.strip().splitlines() if ln.strip()][-2:]
         print("[완성본] 그래픽카드로는 안 돼서 CPU로 할게요 (느리지만 결과는 같아요)\n   이유: " + " / ".join(tail))
     _GPU_STATE[model] = ok
+    memo[key] = {"ok": ok, "at": time.time()}
+    try:
+        os.makedirs(os.path.dirname(_gpu_cache_path()), exist_ok=True)
+        with open(_gpu_cache_path(), "w", encoding="utf-8") as f:
+            json.dump(memo, f)
+    except OSError:
+        pass
     return ok
 
 
@@ -284,10 +318,17 @@ class Finisher:
             model = self.cfg.get("cutout_model", "birefnet-portrait")
             print("[완성본] 누끼 모델 준비 중 (처음 한 번 약 1GB 다운로드)…")
             cpu = ["CPUExecutionProvider"]
+            import onnxruntime as ort
+
+            def opts():
+                so = ort.SessionOptions()           # CPU로 할 땐 코어 절반만 써서 다른 작업이 버벅이지 않게
+                so.intra_op_num_threads = max(1, (os.cpu_count() or 4) // 2)
+                so.inter_op_num_threads = 1
+                return so
             last = None
             for attempt in range(4):              # 큰 파일이라 중간에 끊기면 다시 받기 (받기는 CPU로 안전하게)
                 try:
-                    self._rembg = new_session(model, providers=cpu)
+                    self._rembg = new_session(model, providers=cpu, sess_opts=opts())
                     break
                 except Exception as e:
                     last = e
@@ -303,7 +344,7 @@ class Finisher:
                     self._rembg = new_session(model, providers=["CUDAExecutionProvider"] + cpu)
                 except Exception as e:
                     print(f"[완성본] 그래픽카드 준비 실패 → CPU로 할게요 ({e})")
-                    self._rembg = new_session(model, providers=cpu)
+                    self._rembg = new_session(model, providers=cpu, sess_opts=opts())
             try:
                 prov = self._rembg.inner_session.get_providers()
                 print("[완성본] 누끼: " + ("그래픽카드(GPU) 사용 ✓" if "CUDAExecutionProvider" in prov

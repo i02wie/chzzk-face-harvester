@@ -16,8 +16,74 @@ from . import taste
 _SERVER: dict = {}
 
 
+_THUMB_LOCK = threading.Lock()
+
+
+def thumb_bytes(lib: str, src: str, size: int = 420) -> bytes:
+    import hashlib
+    import cv2
+    import numpy as np
+    st = os.stat(src)
+    key = hashlib.sha1(f"{src}|{st.st_mtime_ns}|{st.st_size}|{size}".encode("utf-8")).hexdigest()[:20]
+    d = os.path.join(lib, "_cache", "미리보기")
+    path = os.path.join(d, key + ".webp")
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        pass
+    img = cv2.imdecode(np.fromfile(src, np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise RuntimeError("읽지 못함")
+    h, w = img.shape[:2]
+    k = min(1.0, size / max(h, w))
+    if k < 1:
+        img = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".webp", img, [cv2.IMWRITE_WEBP_QUALITY, 82])
+    if not ok:
+        raise RuntimeError("미리보기 만들기 실패")
+    data = buf.tobytes()
+    with _THUMB_LOCK:
+        os.makedirs(d, exist_ok=True)
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+    return data
+
+
+_FOD_CACHE: dict = {}
+
+
+def _fod_key(lib: str):
+    from . import finish
+    from . import netsync
+    key = []
+    for p in [os.path.join(lib, finish.OUT_DIR), os.path.join(lib, "_cache", "finish.json"),
+              netsync._votes_path(os.path.dirname(os.path.abspath(lib))),
+              netsync._used_path(os.path.dirname(os.path.abspath(lib)))]:
+        try:
+            key.append(os.stat(p).st_mtime_ns)
+        except OSError:
+            key.append(0)
+    return tuple(key)
+
+
 def finished_on_disk(lib: str) -> dict:
-    """_완성 폴더에 실제로 있는 완성본 (작업자 유무와 상관없이)."""
+    """_완성 폴더에 실제로 있는 완성본 (작업자 유무와 상관없이). 바뀐 게 없으면 저장해 둔 결과 그대로."""
+    try:
+        k = _fod_key(lib)
+    except Exception:
+        k = None
+    c = _FOD_CACHE.get(lib)
+    if k is not None and c and c[0] == k:
+        return {f: dict(v) for f, v in c[1].items()}
+    out = _finished_on_disk(lib)
+    if k is not None:
+        _FOD_CACHE[lib] = (k, out)
+    return {f: dict(v) for f, v in out.items()}
+
+
+def _finished_on_disk(lib: str) -> dict:
     from . import finish
     out = {}
     d = os.path.join(lib, finish.OUT_DIR)
@@ -89,6 +155,11 @@ class FinishWorker(threading.Thread):
 
     def run(self):
         from . import finish
+        try:                                      # 누끼 만드는 동안 다른 작업(브라우저 등)이 먼저 돌게
+            from . import system
+            system.lower_priority()
+        except Exception:
+            pass
         while True:
             lib, file = self.q.get()
             with self.lock:
@@ -137,11 +208,41 @@ class _Handler(SimpleHTTPRequestHandler):
         pass
 
     def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
+        # 사진은 브라우저에 저장해 두고 다시 받지 않게 (예전엔 필터만 바꿔도 수백 장을 매번 다시 받아서 렉)
+        q = urllib.parse.urlparse(self.path)
+        if q.path.lower().endswith((".png", ".webp", ".jpg", ".jpeg")):
+            self.send_header("Cache-Control", "max-age=604800" if "v=" in q.query else "no-cache")
+        else:
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
+
+    def _thumb(self, u) -> bool:
+        """/<스트리머>/_t/<파일> → 목록용 작은 미리보기 (가로세로 최대 420px, 처음 한 번 만들어 _cache/미리보기 에 보관)."""
+        parts = urllib.parse.unquote(u.path).lstrip("/").split("/")
+        if len(parts) < 3 or parts[1] != "_t" or any(x in ("", ".", "..") for x in parts):
+            return False
+        root = self.directory
+        lib = os.path.join(root, parts[0])
+        src = os.path.join(lib, *parts[2:])
+        if not os.path.isdir(os.path.join(lib, "_cache")) or not os.path.isfile(src):
+            self.send_error(404)
+            return True
+        try:
+            data = thumb_bytes(lib, src)
+        except Exception:
+            self.send_error(500)
+            return True
+        self.send_response(200)
+        self.send_header("Content-Type", "image/webp")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return True
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
+        if "/_t/" in u.path and self._thumb(u):
+            return
         if u.path == "/api/finish":
             lib = urllib.parse.parse_qs(u.query).get("lib", [""])[0]
             root = self.directory
@@ -151,6 +252,12 @@ class _Handler(SimpleHTTPRequestHandler):
             if ok:
                 files = w.state(os.path.join(root, lib)) if w else finished_on_disk(os.path.join(root, lib))
             data = {"auto": w is not None, "files": files}
+            try:
+                from . import netsync
+                if netsync.ready():
+                    data["web"] = netsync.status(root)
+            except Exception:
+                pass
             out = json.dumps(data, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")

@@ -9,6 +9,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import threading
+import time
 
 import numpy as np
 import pandas as pd
@@ -46,12 +48,42 @@ def feedback_path(lib: str) -> str:
     return os.path.join(lib, "_cache", FEEDBACK)
 
 
-def load_feedback(lib: str) -> list[dict]:
-    try:
-        with open(feedback_path(lib), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return []
+_FB_LOCK = threading.RLock()       # 평가 저장은 한 번에 하나씩 (동시에 누르면 서로 덮어써서 평가가 사라졌음)
+
+
+def load_feedback(lib: str, strict: bool = False) -> list[dict]:
+    """평가 기록 읽기. 파일이 잠깐 잠겨 있으면(윈도우에서 저장 중) 기다렸다 다시 읽음.
+    strict=True: 파일이 있는데 못 읽으면 빈 목록 대신 오류 (저장할 때 — 빈 목록으로 덮어써 평가가 날아가지 않게)."""
+    path = feedback_path(lib)
+    last = None
+    for _ in range(20):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as e:
+            last = e
+            time.sleep(0.1)
+    if strict:
+        raise RuntimeError(f"평가 기록을 읽지 못했어요 (잠시 뒤 다시 눌러주세요): {last}")
+    return []
+
+
+def _write_feedback(lib: str, fb: list[dict]) -> None:
+    os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
+    _backup(lib)
+    tmp = feedback_path(lib) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(fb, f, ensure_ascii=False)
+    for i in range(20):                    # 윈도우: 다른 곳에서 읽는 중이면 바꿔치기가 잠깐 막힘
+        try:
+            os.replace(tmp, feedback_path(lib))
+            return
+        except PermissionError:
+            if i == 19:
+                raise
+            time.sleep(0.1)
 
 
 def _backup(lib: str, keep: int = 50) -> None:
@@ -88,17 +120,16 @@ def save_vote(lib: str, file: str, vote: float) -> dict | None:
             break
     if pick is None:
         return None
-    fb = [v for v in load_feedback(lib) if not _same(v, pick["vod_id"], pick["t"])]
-    if vote:
-        fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "file": file, "vote": float(vote),
-                   "tags": pick.get("tags", []),
-                   "feat": pick.get("feat", {})})
-    os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
-    _backup(lib)
-    tmp = feedback_path(lib) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(fb, f, ensure_ascii=False)
-    os.replace(tmp, feedback_path(lib))
+    with _FB_LOCK:
+        old = load_feedback(lib, strict=True)
+        fb = [v for v in old if not _same(v, pick["vod_id"], pick["t"])]
+        if vote:
+            fb.append({"vod_id": pick["vod_id"], "t": pick["t"], "file": file, "vote": float(vote),
+                       "tags": pick.get("tags", []),
+                       "feat": pick.get("feat", {})})
+        elif len(fb) < len(old):           # 취소한 것 기록 (백업에서 되살릴 때 다시 살아나지 않게)
+            _log_cancel(lib, pick["vod_id"], pick["t"])
+        _write_feedback(lib, fb)
     return {"ok": True, "n": len(fb)}
 
 
@@ -110,7 +141,12 @@ def save_unrated_votes(lib: str, files: list[str], vote: float) -> list[str]:
     for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
         with open(pj, encoding="utf-8") as f:
             picks += [p for p in json.load(f) if p.get("file") in want]
-    fb = load_feedback(lib)
+    with _FB_LOCK:
+        return _save_unrated(lib, picks, vote)
+
+
+def _save_unrated(lib: str, picks: list[dict], vote: float) -> list[str]:
+    fb = load_feedback(lib, strict=True)
     done = []
     for pick in picks:
         if vote_of(fb, pick["vod_id"], pick["t"]) != 0:
@@ -119,13 +155,73 @@ def save_unrated_votes(lib: str, files: list[str], vote: float) -> list[str]:
                    "tags": pick.get("tags", []), "feat": pick.get("feat", {})})
         done.append(pick["file"])
     if done:
-        os.makedirs(os.path.dirname(feedback_path(lib)), exist_ok=True)
-        _backup(lib)
-        tmp = feedback_path(lib) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(fb, f, ensure_ascii=False)
-        os.replace(tmp, feedback_path(lib))
+        _write_feedback(lib, fb)
     return done
+
+
+# ── 사라진 평가 되살리기 ─────────────────────────────────────
+
+def _cancel_path(lib: str) -> str:
+    return os.path.join(lib, "_cache", "평가취소.json")
+
+
+def _log_cancel(lib: str, vod_id: str, t: float) -> None:
+    try:
+        with open(_cancel_path(lib), encoding="utf-8") as f:
+            log = json.load(f)
+    except (OSError, ValueError):
+        log = []
+    log.append({"vod_id": vod_id, "t": t, "at": time.time()})
+    with open(_cancel_path(lib), "w", encoding="utf-8") as f:
+        json.dump(log[-5000:], f)
+
+
+def restore_lost_votes(lib: str, picks: list[dict]) -> int:
+    """자동 백업(_cache/평가백업)에는 있는데 지금 기록에서 사라진 평가를 되살림.
+    지금 갤러리에 있는 '평가 안 한' 사진만, 직접 취소한 적 없는 것만. 되살린 개수 반환."""
+    d = os.path.join(lib, "_cache", "평가백업")
+    if not os.path.isdir(d):
+        return 0
+    try:
+        with open(_cancel_path(lib), encoding="utf-8") as f:
+            cancels = json.load(f)
+    except (OSError, ValueError):
+        cancels = []
+    with _FB_LOCK:
+        fb = load_feedback(lib, strict=True)
+        found: dict[tuple, dict] = {}           # (방송, 시각) → 그 순간의 가장 최근 평가
+        for name in sorted(os.listdir(d)):          # 오래된 것 → 최근 것 (최근 평가가 이김)
+            if not name.startswith("feedback_"):
+                continue
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    for v in json.load(f):
+                        found[(v["vod_id"], round(float(v["t"]), 2))] = v
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        by_vod: dict[str, list[dict]] = {}
+        for (vid, _), v in found.items():
+            by_vod.setdefault(vid, []).append(v)
+        cur: dict[str, list[dict]] = {}
+        for v in fb:
+            cur.setdefault(v["vod_id"], []).append(v)
+        can: dict[str, list[dict]] = {}
+        for c in cancels:
+            can.setdefault(c.get("vod_id"), []).append(c)
+        add = []
+        for p in picks:
+            vid = p["vod_id"]
+            if vote_of(cur.get(vid, []), vid, p["t"]) != 0 or any(_same(c, vid, p["t"]) for c in can.get(vid, [])):
+                continue
+            best = None
+            for v in by_vod.get(vid, []):
+                if v.get("vote") and _same(v, vid, p["t"]) and (best is None or abs(v["t"] - p["t"]) < abs(best["t"] - p["t"])):
+                    best = v
+            if best is not None:
+                add.append(best)
+        if add:
+            _write_feedback(lib, fb + add)
+    return len(add)
 
 
 def _tol(vod_id: str) -> float:

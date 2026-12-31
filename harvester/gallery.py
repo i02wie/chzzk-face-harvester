@@ -5,6 +5,7 @@ import glob
 import html
 import json
 import os
+import urllib.parse
 
 _CSS = """
 :root{--bg:#0f1012;--card:#1a1b1f;--line:#2a2c31;--fg:#e9e9ec;--mut:#8b8d95;--acc:#00ffa3}
@@ -21,6 +22,7 @@ main{padding:18px 20px 60px}
 .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
 .c{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 .c .im{background:#000;display:flex;align-items:center;justify-content:center;aspect-ratio:4/3}
+#webst{font-size:12px;font-weight:400;color:#7a776f}#webst.bad{color:#c0392b}
 .c img{display:block;max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}
 .m{padding:7px 9px 2px;font-size:12px;color:var(--mut);display:flex;justify-content:space-between;gap:6px}
 .m b{color:var(--acc);font-weight:600;white-space:nowrap}.m a{color:var(--mut)}
@@ -114,7 +116,7 @@ function apply(){
     const done=c.dataset.done==='1';
     const show=!c.dataset.gone&&chipOk(c)&&(!fin||done);
     c.style.display=show?'':'none';
-    const img=c.querySelector('img'); const want=(fin&&done)?finUrl(c):c.dataset.f;
+    const img=c.querySelector('img'); const want=(fin&&done)?finThumb(c):thumbUrl(c);
     if(img.getAttribute('src')!==want) img.setAttribute('src',want);
     if(show&&fin) n++;
   });
@@ -216,11 +218,14 @@ document.querySelectorAll('.c').forEach(c=>{
   c.querySelector('.dn').onclick=()=>vote(c,-1);
   c.querySelector('.md').onclick=()=>vote(c,0.5);
   const i=c.querySelector('img');
-  i.onload=()=>{const p=c.querySelector('.px'); if(p) p.textContent=i.naturalWidth+'×'+i.naturalHeight+' px (원본 해상도 그대로)';};
+  {const p=c.querySelector('.px'); if(p&&c.dataset.wh) p.textContent=c.dataset.wh+' px (원본 해상도 그대로)';}
   i.onclick=()=>{ if(view==='fin') showFin=true; openLb(c); };
 });
 const lb=document.getElementById('lb'),li=lb.querySelector('img');let cur=null;
 let showFin=false;
+// 목록에는 작은 미리보기(_t/…)만, 크게 볼 때만 원본 — 사진이 많아도 버벅이지 않게
+function thumbUrl(c){return '_t/'+encodeURIComponent(c.dataset.f)+'?v=1';}
+function finThumb(c){return c.dataset.done==='1'?'_t/_완성/'+encodeURIComponent(c.dataset.f)+'?v='+(c.dataset.ver||0):thumbUrl(c);}
 function finUrl(c){return c.dataset.done==='1'?'_완성/'+encodeURIComponent(c.dataset.f)+'?v='+(c.dataset.ver||0):null;}
 function openLb(c){if(cropping) endCrop();cur=c;const fu=finUrl(c);li.src=(showFin&&fu)?fu:c.dataset.f;
   lb.classList.toggle('fin',!!(showFin&&fu));lb.classList.toggle('orig',c.dataset.mode==='orig');
@@ -245,6 +250,7 @@ document.addEventListener('keydown',e=>{
 });
 function setFin(c,st){
   const z=c.querySelector('.fz'); if(!z) return;
+  const sig=JSON.stringify(st||null); if(c._sig===sig) return; c._sig=sig;   // 바뀐 카드만 다시 그리기
   if(!st){ z.innerHTML=''; c.dataset.done='0'; return; }
   if(st.st==='완성'){
     const changed=c.dataset.ver!==String(st.ver||0);
@@ -356,14 +362,33 @@ async function saveCrop(){
   const r=rect.map(v=>Math.round(v*100000)/100000);
   endCrop(); await finEdit({crop:r});
 }
+function webSt(w){
+  const el=document.getElementById('webst'); if(!el) return;
+  if(!w){ el.textContent=''; return; }
+  const ago=t=>{const m=Math.round((Date.now()/1000-t)/60); return m<1?'방금':m<60?m+'분 전':Math.round(m/60)+'시간 전';};
+  if(w.error&&(!w.last_ok||w.last_fail>w.last_ok)){ el.className='bad'; el.textContent='공유 사이트 올리기 실패: '+w.error; }
+  else if(w.last_ok){ el.className=''; el.textContent=`공유 사이트 ${ago(w.last_ok)} 업데이트 ✓ (바뀐 게 있으면 15분 안에 몰아서 올려요)`; }
+}
 async function poll(){
   if(!saveOK) return;
   try{const r=await fetch('/api/finish?lib='+encodeURIComponent(LIB)); const d=await r.json();
-    document.querySelectorAll('.c').forEach(c=>setFin(c,d.files[c.dataset.f])); apply();}catch(e){}
+    document.querySelectorAll('.c').forEach(c=>setFin(c,d.files[c.dataset.f])); apply(); webSt(d.web);}catch(e){}
 }
-setInterval(poll,2500);
+setInterval(()=>{ if(!document.hidden) poll(); },4000);
 counts(); apply(); poll();
 """
+
+
+def _wh(path: str) -> str:
+    """PNG 머리말에서 가로×세로만 읽기 (사진 전체를 안 열어서 빠름)."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(24)
+        if h[:8] == b"\x89PNG\r\n\x1a\n":
+            return f"{int.from_bytes(h[16:20], 'big')}×{int.from_bytes(h[20:24], 'big')}"
+    except OSError:
+        pass
+    return ""
 
 
 def write_gallery(lib: str) -> str:
@@ -409,8 +434,8 @@ def write_gallery(lib: str) -> str:
         lk = (f' <span class="lk" title="취향 학습: 👍 받을 확률">♥{int(p["like"] * 100)}</span>'
               if p.get("like") is not None else "")
         cards.append(
-            f'<div class="c" data-i="{ci}" data-calm="{1 if p.get("calm") else 0}" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
-            f'<img loading="lazy" src="{e(p["file"])}" alt=""></div>'
+            f'<div class="c" data-i="{ci}" data-wh="{e(_wh(os.path.join(lib, p["file"])))}" data-calm="{1 if p.get("calm") else 0}" data-t="{e("|".join(tags))}" data-f="{e(p["file"])}" data-v="{v}" data-done="{done}"><div class="im">'
+            f'<img loading="lazy" decoding="async" src="_t/{e(urllib.parse.quote(p["file"]))}?v=1" alt=""></div>'
             f'<div class="m"><span>{when}</span><b title="과장도: 이 방송 안에서 상위 %">상위 {top}%{lk}</b></div>'
             f'<div class="tg">{"".join(f"<i>{e(t)}</i>" for t in tags)}</div><div class="px"></div>'
             f'<div class="v"><button class="up" title="좋아요 (1) — 다시 누르면 취소">👍</button>'
@@ -423,7 +448,7 @@ def write_gallery(lib: str) -> str:
     doc = (f'<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">'
            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
            f'<title>{e(name)} 표정 라이브러리</title><style>{_CSS}</style></head><body data-lib="{e(name)}">'
-           f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span></h1>'
+           f'<header><h1>{e(name)} <span>· VOD {vods}개 · {len(picks)}장 · 크게 터진 순 · <span id="cnt"></span></span> <span id="webst"></span></h1>'
            f'<div class="tabs"><button class="on" data-view="all">전체</button>'
            f'<button id="tabfin" data-view="fin">✂ 완성본</button>'
            f'<button class="bulk" id="bulkdn" hidden></button>'

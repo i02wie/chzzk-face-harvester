@@ -405,7 +405,17 @@ def open_gallery(root: str, lib: str) -> None:
     import webbrowser
     from harvester import server
     from harvester.gallery import write_gallery
-    from harvester import trash
+    from harvester import trash, taste
+    try:                                    # 예전에 평가했는데 기록에서 사라진 것 되살리기 (자동 백업에서)
+        allp = []
+        for pj in glob.glob(os.path.join(lib, "_cache", "*", "picks.json")):
+            with open(pj, encoding="utf-8") as f:
+                allp += [p for p in json.load(f) if os.path.exists(os.path.join(lib, p["file"]))]
+        r = taste.restore_lost_votes(lib, allp)
+        if r:
+            print(f"[평가] 기록에서 사라졌던 평가 {r}개를 자동 백업에서 되살렸어요")
+    except Exception as e:
+        print(f"[평가] 사라진 평가 확인 건너뜀: {e}")
     n = trash.purge_disliked(lib)
     if n:
         print(f"[정리] 👎 누른 {n}장을 갤러리에서 뺐어요 (원본은 그대로, 파일은 _cache/삭제됨 으로)")
@@ -459,7 +469,6 @@ def menu(parser) -> None:
         print(" 1) 테스트로 짧게 수집  (방송 앞·중간·뒤 3분씩 4구간만 받아서)")
         print(" 2) 전체 수집")
         print(" 3) 다시 고르기  (👍/👎 평가나 config.yaml 바꾼 뒤 — 재분석 없이 몇 초)")
-        print(" 4) 배경 지우기  (rembg / ComfyUI)")
         print(" 5) 갤러리 열기  (👍/👎 평가 → 취향 학습)")
         print(" 6) 결과 폴더 열기")
         print(" 7) 👍 컷 완성본 한꺼번에 만들기  (배경 누끼)")
@@ -495,20 +504,6 @@ def menu(parser) -> None:
                     a = parser.parse_args(["reselect", lib])
                     a.func(a)
                     open_gallery(root, lib)
-            elif c == "4":
-                lib = _choose_library(root)
-                if not lib:
-                    continue
-                wf = input("ComfyUI 워크플로(API JSON) 경로 — 없으면 엔터 (배경만 로컬로 지움): ").strip().strip('"')
-                if wf:
-                    a = parser.parse_args(["clean", lib, "--workflow", wf])
-                else:
-                    print("[준비] 배경 제거 도구 설치 확인 중…")
-                    from harvester.finish import ensure_rembg
-                    ensure_rembg()
-                    a = parser.parse_args(["clean", lib, "--backend", "rembg"])
-                a.func(a)
-                open_path(os.path.join(lib, "_정리본"))
             elif c == "5":
                 lib = _choose_library(root)
                 if lib:

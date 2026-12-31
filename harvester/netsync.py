@@ -108,12 +108,19 @@ def _picks(lib: str) -> dict:
     return out
 
 
-def _thumb(src: str, dst: str) -> None:
+CROP_W = 900          # 사이트에서 자르기용 전체 그림 (긴 쪽)
+
+
+def _thumb(src: str, dst: str, longest: int | None = None) -> None:
     img = cv2.imdecode(np.fromfile(src, np.uint8), cv2.IMREAD_UNCHANGED)
     if img is None:
         raise RuntimeError("읽기 실패")
     h, w = img.shape[:2]
-    if w > THUMB_W:
+    if longest:
+        k = longest / max(h, w)
+        if k < 1:
+            img = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
+    elif w > THUMB_W:
         img = cv2.resize(img, (THUMB_W, int(h * THUMB_W / w)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".webp", img, [cv2.IMWRITE_WEBP_QUALITY, 84])
     if not ok:
@@ -166,6 +173,18 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
             fw, fh = _png_size(src) or (0, 0)
             files[f"/i/{iid}.webp"] = th
             files[f"/f/{iid}.png"] = src
+            # 사이트에서 다시 자르기용: 자르기 전 전체 그림 (누끼 원본 또는 원본 사진)을 작게
+            cr = 0
+            full = os.path.join(lib, fn) if rep.get("mode") == "orig" else finish.raw_path(lib, fn)
+            if os.path.exists(full):
+                rp = os.path.join(tdir, iid + "_r.webp")
+                try:
+                    if not os.path.exists(rp) or os.path.getmtime(rp) < os.path.getmtime(full):
+                        _thumb(full, rp, CROP_W)
+                    files[f"/r/{iid}.webp"] = rp
+                    cr = int(os.path.getmtime(rp))
+                except Exception:
+                    cr = 0
             tags = [t for t in (p.get("tags") or []) if t not in ("모아둔것",)]
             pid = _id(code, lib, "pick:" + fn)               # 👍 전에 원본으로 올라가 있던 같은 사진
             if iid not in added:
@@ -174,7 +193,7 @@ def collect(root: str, c: dict) -> tuple[dict[str, str | bytes], list[dict]]:
             items.append({"id": iid, "v": int(stt.st_mtime), "t": added[iid], "used": 1 if used.get(iid, used.get(pid)) else 0,
                           "name": fn, "lib": os.path.basename(lib),
                           "tags": tags, "star": 1 if rep.get("star") else 0, "q": rep.get("q"),
-                          "mode": rep.get("mode", "cut"), "w": fw, "h": fh,
+                          "mode": rep.get("mode", "cut"), "w": fw, "h": fh, "cr": cr, "box": rep.get("box"),
                           "up": votes.get(iid, {}).get("up", 0), "dn": votes.get(iid, {}).get("dn", 0)})
     # 👍 안 해도 사이트에 바로 올릴 태그 (config.yaml 의 web.include_tags) — 누끼 전이라 원본 크롭으로
     # 👍 했는데 누끼가 아직 없는 사진도 원본 크롭으로 먼저 올림 (누끼가 생기면 누끼로 바뀜)
@@ -283,6 +302,7 @@ def fetch_votes(root: str, c: dict) -> bool:
     """사이트에서 누른 👍/👎를 가져와 사진별로 합침 (한 사람은 마지막에 누른 것만). 바뀌었으면 True."""
     latest: dict[tuple[str, str], tuple[str, int]] = {}
     used_last: dict[str, tuple[str, int]] = {}
+    crop_last: dict[str, tuple[str, str]] = {}
     for page in range(1, 51):
         subs = _req("GET", f"{API}/sites/{c['site_id']}/submissions?per_page=100&page={page}", c["token"])
         if not subs:
@@ -291,6 +311,11 @@ def fetch_votes(root: str, c: dict) -> bool:
             d = sub.get("data") or {}
             form = sub.get("form_name") or d.get("form-name")
             if d.get("bot-field"):
+                continue
+            if form == "crop":
+                iid, when = str(d.get("id", ""))[:40], str(sub.get("created_at", ""))
+                if iid and (iid not in crop_last or when >= crop_last[iid][0]):
+                    crop_last[iid] = (when, str(d.get("box", ""))[:80])
                 continue
             if form == "used":
                 iid, when = str(d.get("id", ""))[:40], str(sub.get("created_at", ""))
@@ -327,7 +352,55 @@ def fetch_votes(root: str, c: dict) -> bool:
     if used != load_used(root):
         _save_json(_used_path(root), used)
         changed = True
+    if crop_last and apply_crops(root, c, crop_last):
+        changed = True
     return changed
+
+
+def _crops_path(root: str) -> str:
+    return os.path.join(root, "_웹", "crops_applied.json")
+
+
+def parse_box(v: str):
+    """'auto' 또는 'x0,y0,x1,y1' (0~1) → None(자동) / 리스트. 이상하면 예외."""
+    if v == "auto":
+        return None
+    b = [float(x) for x in v.split(",")]
+    if len(b) != 4 or not (0 <= b[0] < b[2] <= 1 and 0 <= b[1] < b[3] <= 1) or b[2] - b[0] < 0.02 or b[3] - b[1] < 0.02:
+        raise ValueError("bad box")
+    return [round(x, 5) for x in b]
+
+
+def apply_crops(root: str, c: dict, crop_last: dict) -> int:
+    """공유 사이트에서 누가 다시 자른 것을 내 컴퓨터 완성본에 적용 (새로 들어온 것만). 적용한 개수."""
+    from . import finish
+    done = _load_json(_crops_path(root))
+    todo = {k: v for k, v in crop_last.items() if done.get(k, "") < v[0]}
+    if not todo:
+        return 0
+    where = {}
+    for lib in _libs(root):
+        for fn in os.listdir(os.path.join(lib, finish.OUT_DIR)):
+            if fn.lower().endswith(".png"):
+                where[_id(c["code"], lib, fn)] = (lib, fn)
+    n = 0
+    for iid, (when, box) in todo.items():
+        done[iid] = when
+        if iid not in where:
+            continue
+        lib, fn = where[iid]
+        try:
+            b = parse_box(box)
+            if (finish.load_info(lib).get(fn) or {}).get("crop") == b:
+                continue
+            finish.update_info(lib, fn, crop=b)
+            finish.render(lib, fn)
+            n += 1
+            print(f"[웹] 공유 사이트에서 다시 자른 것 적용: {fn}")
+        except Exception as e:
+            print(f"[웹] 공유 사이트 자르기 적용 못함 ({fn}): {e}")
+    _save_json(_crops_path(root), done)
+    return n
 
 
 def votes_for_lib(lib: str) -> dict[str, dict]:
@@ -389,6 +462,8 @@ def _req(method: str, url: str, token: str, body: bytes | None = None, ctype: st
             raise RuntimeError("Netlify 키(토큰)가 맞지 않아요 — 메뉴 9에서 다시 넣어주세요") from None
         if e.code == 404:
             raise RuntimeError("Netlify 사이트를 찾을 수 없어요 (site_id 확인)") from None
+        if e.code == 429:
+            raise RuntimeError("Netlify 올리기 횟수 한도에 걸렸어요 (하루 약 100번) — 몇 시간 뒤 자동으로 다시 올려요") from None
         raise RuntimeError(f"Netlify 오류 {e.code}: {msg}") from None
     return json.loads(raw) if raw else {}
 
@@ -436,6 +511,33 @@ def deploy(c: dict, files: dict[str, str | bytes], verbose: bool = True) -> dict
     return {"state": "processing"}
 
 
+def _status_path(root: str) -> str:
+    return os.path.join(root, "_웹", "sync_status.json")
+
+
+def _status(root: str, ok: bool, n: int, error: str = "") -> None:
+    st = _load_json(_status_path(root))
+    now = time.time()
+    log = [t for t in st.get("deploys", []) if now - t < 86400]
+    if ok:
+        log.append(now)
+        st.update(last_ok=now, error="")
+    else:
+        st.update(last_fail=now, error=error)
+    st.update(deploys=log, n=n, at=now)
+    try:
+        _save_json(_status_path(root), st)
+    except OSError:
+        pass
+
+
+def status(root: str) -> dict:
+    """공유 사이트 올리기 상태 (갤러리 위쪽에 보여줌)."""
+    st = _load_json(_status_path(os.path.abspath(root)))
+    return {"last_ok": st.get("last_ok"), "last_fail": st.get("last_fail"), "error": st.get("error", ""),
+            "today": len([t for t in st.get("deploys", []) if time.time() - t < 86400]), "n": st.get("n")}
+
+
 def sync(root: str, verbose: bool = True) -> int | None:
     """지금 한 번 올리기. 올린 사진 수 반환 (설정 안 돼 있으면 None)."""
     c = load_conf()
@@ -447,7 +549,12 @@ def sync(root: str, verbose: bool = True) -> int | None:
         if verbose:
             print(f"[웹] 받는 사람 👍/👎 가져오기 건너뜀: {e}")
     files, items = collect(root, c)
-    deploy(c, files, verbose)
+    try:
+        deploy(c, files, verbose)
+    except Exception as e:
+        _status(root, ok=False, error=str(e), n=len(items))
+        raise
+    _status(root, ok=True, n=len(items))
     if verbose:
         print(f"[웹] 외부 공유 갤러리 반영 완료: 사진 {len(items)}장 → {share_url(c)}")
     return len(items)
@@ -456,9 +563,9 @@ def sync(root: str, verbose: bool = True) -> int | None:
 # ── 자동으로 올리기 (프로그램이 켜져 있는 동안) ─────────────
 
 class AutoSync(threading.Thread):
-    """완성본 폴더·설정이 바뀌면 30초~1분 안에 자동으로 올림."""
+    """완성본 폴더·설정이 바뀌면 자동으로 올림 (15분에 한 번까지 몰아서)."""
 
-    def __init__(self, root: str, every: float = 30.0):
+    def __init__(self, root: str, every: float = 60.0):
         super().__init__(daemon=True)
         self.root, self.every = os.path.abspath(root), every
         self.last_sig = None
@@ -485,20 +592,25 @@ class AutoSync(threading.Thread):
                     pass
         return hash(tuple(sorted(sig)))
 
+    GAP = 15 * 60            # 자동 올리기는 15분에 한 번까지 (Netlify는 하루 올리기 횟수가 정해져 있음)
+    DAILY = 80               # 하루 자동 올리기 최대 (메뉴 9는 따로)
+
     def run(self):
-        last_votes = 0.0
+        last_votes, last_try = 0.0, 0.0
         while True:
             try:
                 if ready():
-                    if time.time() - last_votes > 120:          # 2분마다 받는 사람 👍/👎 확인
+                    if time.time() - last_votes > 120:          # 2분마다 받는 사람 👍/👎·사용함·자르기 확인
                         last_votes = time.time()
                         try:
                             fetch_votes(self.root, load_conf())
                         except Exception:
                             pass
                     s = self._sig()
-                    if s != self.last_sig:
+                    today = status(self.root)["today"]
+                    if s != self.last_sig and time.time() - last_try >= self.GAP and today < self.DAILY:
                         time.sleep(self.every)                # 여러 장이 연달아 바뀌면 한 번에
+                        last_try = time.time()
                         s = self._sig()
                         n = sync(self.root, verbose=False)
                         self.last_sig = s
