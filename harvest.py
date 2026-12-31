@@ -451,6 +451,26 @@ def _libraries(root: str) -> list[str]:
     return sorted(d for d in glob.glob(os.path.join(root, "*")) if os.path.isdir(os.path.join(d, "_cache")))
 
 
+def _split_sources(raw: str) -> list[str]:
+    """주소/파일 경로 나누기. 따옴표로 감싼 경로("C:\\...\\a b.mp4")와 띄어쓰기 있는 파일 경로도 그대로."""
+    out, cur, q = [], "", False
+    for ch in raw:
+        if ch == '"':
+            q = not q
+            continue
+        if ch.isspace() and not q:
+            if cur:
+                out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur:
+        out.append(cur)
+    if len(out) > 1 and not all(o.startswith("http") or os.path.exists(o) for o in out) and os.path.exists(raw.strip('" ')):
+        return [raw.strip('" ')]                         # 따옴표 없이 붙여넣은, 띄어쓰기 있는 파일 경로
+    return out
+
+
 def _choose_library(root: str) -> str | None:
     libs = _libraries(root)
     if not libs:
@@ -485,10 +505,23 @@ def menu(parser) -> None:
                 recs = _load_speed(root)
                 if c == "2" and recs:
                     print("  " + estimate_text(recs[-1]))
-                url = input("치지직 다시보기 주소 (여러 개면 띄어쓰기로): ").strip().split()
+                raw = input("치지직 다시보기 주소 또는 내 컴퓨터의 영상 파일 경로 (여러 개면 띄어쓰기로): ").strip()
+                url = _split_sources(raw)
                 if not url:
                     continue
                 args = ["run", *url, "--out", root]
+                if any(os.path.isfile(u) for u in url):     # 내 컴퓨터 영상: 어느 스트리머 폴더에 넣을지
+                    libs = _libraries(root)
+                    if libs:
+                        print("이 영상의 사진을 넣을 스트리머 폴더:")
+                        for i, d in enumerate(libs, 1):
+                            print(f"  {i}) {os.path.basename(d)}")
+                        sel = input(f"번호 (엔터 = 1번 {os.path.basename(libs[0])}, 새 이름은 직접 입력): ").strip()
+                        name = (os.path.basename(libs[int(sel) - 1]) if sel.isdigit() and 0 < int(sel) <= len(libs)
+                                else (sel or os.path.basename(libs[0])))
+                    else:
+                        name = input("스트리머 이름 (폴더 이름): ").strip() or "local"
+                    args += ["--channel", name]
                 if c == "1":
                     args.append("--test")
                 rng = input("특정 구간만? 예) 1:20:00-2:00:00  (그냥 엔터 = 안 함): ").strip()
