@@ -16,6 +16,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -31,7 +32,8 @@ def bootstrap(skip_update: bool) -> None:
         try:
             if updater.update(HERE, quiet=True):
                 os.environ["HARVEST_UPDATED"] = "1"
-                os.execv(sys.executable, [sys.executable, *sys.argv])   # 새 코드로 다시 시작
+                # 새 코드로 다시 시작. (윈도우 os.execv 는 띄어쓰기 있는 경로를 둘로 쪼개서 subprocess 로)
+                raise SystemExit(subprocess.call([sys.executable, *sys.argv]))
         except Exception as e:
             print(f"(업데이트 건너뜀: {e})")
 
@@ -166,8 +168,28 @@ def cmd_run(a):
         return _cmd_run(a)
 
 
+def _join_split_paths(items: list[str]) -> list[str]:
+    """띄어쓰기에서 잘려 들어온 파일 경로 다시 붙이기 ('…\\2026-12-29', '18-33-30.mp4' → 하나)."""
+    out, i = [], 0
+    while i < len(items):
+        cur = items[i]
+        if not cur.startswith("http") and not os.path.exists(cur):
+            for j in range(i + 1, len(items)):
+                cand = " ".join(items[i:j + 1])
+                if os.path.exists(cand):
+                    cur, i = cand, j
+                    break
+        out.append(cur)
+        i += 1
+    return out
+
+
 def _cmd_run(a):
     from harvester import pipeline, sources, video
+    a.sources = _join_split_paths(a.sources)
+    for s_ in a.sources:
+        if re.match(r"^[A-Za-z]:[\\/]", s_) and not os.path.exists(s_):
+            raise SystemExit(f"영상 파일을 찾을 수 없어요: {s_}")
     video.require_ffmpeg()
     cfg = load_cfg(a.config)
     if a.fps:
